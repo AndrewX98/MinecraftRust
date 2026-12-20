@@ -20,6 +20,27 @@ use crate::eglut::event::eglutPollEvents;
 use crate::eglut::state::EGLUT_OPENGL_ES2_BIT;
 use crate::rust_bridge::fake_egl::{fake_egl_get_proc_address, fake_egl_install_library};
 
+// ── window-backend selection (Linux only) ──
+//
+// `--window-backend glfw` routes every exported helper below to the GLFW
+// backend (`crate::glfw_window`, the same file macOS ships) so the mac
+// windowing/event code can be exercised visually under Xvfb+Mesa.
+// Default is `eglut` — normal Linux behavior is untouched.
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "macos"))]
+static USE_GLFW: AtomicBool = AtomicBool::new(false);
+/// Enable the GLFW test-hatch backend. Called once from arg parsing,
+/// before any window exists.
+#[cfg(not(target_os = "macos"))]
+pub fn set_use_glfw(v: bool) {
+    USE_GLFW.store(v, Ordering::Relaxed);
+}
+#[cfg(not(target_os = "macos"))]
+pub fn using_glfw() -> bool {
+    USE_GLFW.load(Ordering::Relaxed)
+}
+
 /// The window token, i.e. the value the game treats as its ANativeWindow /
 /// GameWindow*. This is the eglut X11 window id (stable, non-null once the
 /// window exists). `mc_get_window_token` returns null before window creation so
@@ -61,6 +82,10 @@ unsafe fn create_window(title: &str) -> *mut c_void {
 /// Returns the process-lifetime window token, or null if no window exists yet.
 #[no_mangle]
 pub unsafe extern "C" fn mc_get_window_token() -> *mut c_void {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        return crate::glfw_window::mc_get_window_token();
+    }
     window_token()
 }
 
@@ -69,6 +94,10 @@ pub unsafe extern "C" fn mc_get_window_token() -> *mut c_void {
 /// the FakeEGL GL overrides (mirrors the old C++ `mc_create_default_window`).
 #[no_mangle]
 pub unsafe extern "C" fn mc_create_default_window() -> *mut c_void {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        return crate::glfw_window::mc_create_default_window();
+    }
     log::info!("Launcher: Loading gamepad mappings");
     crate::window_callbacks::window_callbacks_load_gamepad_mappings();
     log::info!("Launcher: Creating window");
@@ -79,36 +108,73 @@ pub unsafe extern "C" fn mc_create_default_window() -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn mc_window_show(_w: *mut c_void) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::mc_window_show(_w);
+        return;
+    }
     eglutShowWindow();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fake_looper_window_poll_events(_w: *mut c_void) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::fake_looper_window_poll_events(_w);
+        return;
+    }
     eglutPollEvents();
 }
 
 /// C++ `GameWindow::startTextInput` was a no-op (base class default).
 #[no_mangle]
-pub unsafe extern "C" fn fake_looper_window_start_text_input(_w: *mut c_void) {}
+pub unsafe extern "C" fn fake_looper_window_start_text_input(_w: *mut c_void) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::fake_looper_window_start_text_input(_w);
+        return;
+    }
+}
 
 /// C++ `GameWindow::stopTextInput` was a no-op (base class default).
 #[no_mangle]
-pub unsafe extern "C" fn fake_looper_window_stop_text_input(_w: *mut c_void) {}
+pub unsafe extern "C" fn fake_looper_window_stop_text_input(_w: *mut c_void) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::fake_looper_window_stop_text_input(_w);
+        return;
+    }
+}
 
 /// Upstream FakeEGL path: surface handle IS the window token. Binding/unbinding
 /// goes through the Rust eglut singleton (`eglutMakeCurrent`, win < 0 unbinds).
 #[no_mangle]
 pub unsafe extern "C" fn game_window_make_current(_w: *mut c_void, active: i32) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::game_window_make_current(_w, active);
+        return;
+    }
     eglutMakeCurrent(if active != 0 { 1 } else { -1 });
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn game_window_swap_buffers(_w: *mut c_void) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::game_window_swap_buffers(_w);
+        return;
+    }
     eglutSwapBuffers();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn game_window_get_size(_w: *mut c_void, out_w: *mut i32, out_h: *mut i32) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::game_window_get_size(_w, out_w, out_h);
+        return;
+    }
     eglutGetWindowSize(out_w, out_h);
 }
 
@@ -116,6 +182,11 @@ pub unsafe extern "C" fn game_window_get_size(_w: *mut c_void, out_w: *mut i32, 
 /// (replaces `window->getWindowSize`, `window` is now an opaque token).
 #[no_mangle]
 pub unsafe extern "C" fn mc_get_window_size(out_w: *mut i32, out_h: *mut i32) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::mc_get_window_size(out_w, out_h);
+        return;
+    }
     eglutGetWindowSize(out_w, out_h);
 }
 
@@ -123,6 +194,11 @@ pub unsafe extern "C" fn mc_get_window_size(out_w: *mut i32, out_h: *mut i32) {
 /// (replaces `window->setClipboardText`).
 #[no_mangle]
 pub unsafe extern "C" fn mc_set_clipboard_text(text: *const c_char) {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        crate::glfw_window::mc_set_clipboard_text(text);
+        return;
+    }
     if !text.is_null() {
         eglutSetClipboardText(text);
     }
@@ -183,11 +259,38 @@ pub unsafe fn mc_setup_graphics_only() {
 /// GLES2 symbols into the Rust linker.
 #[no_mangle]
 pub unsafe extern "C" fn mc_create_window_and_setup_graphics() {
+    #[cfg(not(target_os = "macos"))]
+    if using_glfw() {
+        // GLFW manages its own X connection; XInitThreads is an eglut/Mesa
+        // requirement and must not run on this path.
+        crate::glfw_window::mc_create_window_and_setup_graphics();
+        return;
+    }
     // XInitThreads is required by Mesa EGL for multi-threaded X access.
     x11::xlib::XInitThreads();
     log::info!("LAUNCHER: XInitThreads() called successfully");
     mc_create_window_only();
     mc_setup_graphics_only();
+}
+
+/// Smoke helper: paint one solid frame. eglut path is a no-op (the window
+/// being mapped open is the existing proof); the GLFW path clears to a
+/// solid color, reads back the center pixel, and swaps. The readback is
+/// logged ~1/s as definitive pixel proof — screenshots can't capture
+/// headless/Xwayland roots, but glReadPixels sees the real framebuffer.
+#[cfg(not(target_os = "macos"))]
+pub unsafe fn smoke_frame(r: f32, g: f32, b: f32) {
+    if using_glfw() {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match crate::glfw_window::smoke_frame_readback(r, g, b) {
+            Some((rr, gg, bb)) if n % 60 == 0 => {
+                log::info!("SMOKE-GLFW: center pixel = ({rr},{gg},{bb})")
+            }
+            None if n == 0 => log::warn!("SMOKE-GLFW: readback unavailable"),
+            _ => {}
+        }
+    }
 }
 
 /// Resolves the real libEGL `eglGetProcAddress` (the old C++

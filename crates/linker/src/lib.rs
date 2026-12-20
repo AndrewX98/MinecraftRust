@@ -1904,6 +1904,14 @@ fn load_library_internal_no_ctors(
                 }
             }
         }
+        // TEMP DEBUG: verify GOT slots for suspect symbols right after relocate.
+        if name.contains("minecraftpe") {
+            reloc::debug_dump_named_slots(&loaded.soinfo,
+                &["strerror", "pthread_mutex_lock", "pthread_mutex_unlock", "write", "__errno"]);
+            for n in ["strerror", "pthread_mutex_lock"] {
+                eprintln!("LINKDBG resolve({}) = {:x?}", n, resolve(n));
+            }
+        }
         // Restore per-segment protections (text -> r-x, data -> rw-, etc.)
         // mprotect(2) requires addr to be page-aligned, so align each segment.
         const PAGE_SIZE: usize = 0x1000;

@@ -77,6 +77,13 @@ pub struct EglutState {
     pub xtext_uri_list: Atom,
     pub dnd_source: i64, pub dnd_version: i64, pub dnd_format: i32,
     pub current_window: Option<Box<EglutWindow>>,
+    // Relative-movement bookkeeping for the GLFW test-hatch backend
+    // (platform/macos/game_window.rs). The eglut path keeps using the
+    // RELATIVE_MOVEMENT_* statics below; these fields are only touched
+    // when --window-backend=glfw is active.
+    pub relative_movement_enabled: bool,
+    pub relative_movement_last_x: i32,
+    pub relative_movement_last_y: i32,
 }
 
 pub static mut STATE: EglutState = EglutState {
@@ -92,6 +99,9 @@ pub static mut STATE: EglutState = EglutState {
     xdnd_action_copy: 0, xtext_uri_list: 0,
     dnd_source: 0, dnd_version: 0, dnd_format: 0,
     current_window: None,
+    relative_movement_enabled: false,
+    relative_movement_last_x: 0,
+    relative_movement_last_y: 0,
 };
 
 pub static mut RELATIVE_MOVEMENT_ENABLED: bool = false;
@@ -106,4 +116,45 @@ pub unsafe fn now_ms() -> i64 {
     let mut tv = std::mem::zeroed::<libc::timeval>();
     libc::gettimeofday(&mut tv, std::ptr::null_mut());
     tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000
+}
+
+/// Placeholder-window helper for the GLFW test-hatch backend
+/// (mirrors platform/macos/eglut.rs). The eglut path never calls this;
+/// it only exists so platform/macos/game_window.rs compiles on Linux.
+pub unsafe fn ensure_window(width: i32, height: i32) -> *mut EglutWindow {
+    if STATE.current_window.is_none() {
+        STATE.current_window = Some(Box::new(EglutWindow {
+            xwin: 0,
+            width: width.max(1),
+            height: height.max(1),
+            x: 0,
+            y: 0,
+            context: std::ptr::null_mut(),
+            surface: std::ptr::null_mut(),
+            config: std::ptr::null_mut(),
+            reshape_cb: None,
+            display_cb: None,
+            keyboard_cb: None,
+            drop_cb: None,
+            special_cb: None,
+            paste_cb: None,
+            mouse_cb: None,
+            mouse_raw_cb: None,
+            mouse_button_cb: None,
+            touch_start_cb: None,
+            touch_update_cb: None,
+            touch_end_cb: None,
+            focus_cb: None,
+            close_cb: None,
+            keyboardstate: 0,
+        }));
+    }
+    let win = STATE.current_window.as_mut().unwrap().as_mut() as *mut EglutWindow;
+    if width > 0 {
+        (*win).width = width;
+    }
+    if height > 0 {
+        (*win).height = height;
+    }
+    win
 }

@@ -76,20 +76,79 @@ fn to_host_mutex(m: *const bionic_pthread_mutex_t) -> *mut libc::pthread_mutex_t
     }
 }
 
+// Host condition variables are always created with CLOCK_MONOTONIC on Linux
+// (matching the clock the game uses for timed waits). The wrapper remembers
+// which clock callers expect for pthread_cond_timedwait (bionic defaults to
+// CLOCK_REALTIME; PTHREAD_COND_INITIALIZER_MONOTONIC_NP / condattr_setclock
+// select monotonic), and timed waits convert the deadline to the host clock.
+#[repr(C)]
+struct HostCond {
+    cond: libc::pthread_cond_t,
+    clock: u32,
+}
+
+const COND_CLOCK_REALTIME: u32 = 0;
+const COND_CLOCK_MONOTONIC: u32 = 1;
+const COND_CLOCK_BOOTTIME: u32 = 7;
+
+fn host_cond_clock() -> u32 {
+    #[cfg(not(target_os = "macos"))]
+    { COND_CLOCK_MONOTONIC }
+    #[cfg(target_os = "macos")]
+    { COND_CLOCK_REALTIME }
+}
+
+fn clock_id(v: u32) -> libc::clockid_t {
+    match v {
+        1 => libc::CLOCK_MONOTONIC,
+        7 => libc::CLOCK_BOOTTIME,
+        _ => libc::CLOCK_REALTIME,
+    }
+}
+
+unsafe fn init_host_cond_into(cond: *mut libc::pthread_cond_t) -> i32 {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut hattr: libc::pthread_condattr_t = std::mem::zeroed();
+        libc::pthread_condattr_init(&mut hattr);
+        libc::pthread_condattr_setclock(&mut hattr, libc::CLOCK_MONOTONIC);
+        let ret = libc::pthread_cond_init(cond, &hattr);
+        libc::pthread_condattr_destroy(&mut hattr);
+        ret
+    }
+    #[cfg(target_os = "macos")]
+    {
+        libc::pthread_cond_init(cond, std::ptr::null())
+    }
+}
+
+unsafe fn alloc_host_cond(clock: u32) -> *mut HostCond {
+    let mut hc = Box::new(HostCond { cond: std::mem::zeroed(), clock });
+    let ret = init_host_cond_into(&mut hc.cond as *mut libc::pthread_cond_t);
+    if ret != 0 { return std::ptr::null_mut(); }
+    Box::into_raw(hc)
+}
+
 fn to_host_cond(c: *const bionic_pthread_cond_t) -> *mut libc::pthread_cond_t {
     let v = load_payload(c);
     if is_initialized(v) { return v as *mut libc::pthread_cond_t; }
-    let host = unsafe { libc::malloc(std::mem::size_of::<libc::pthread_cond_t>()) as *mut libc::pthread_cond_t };
+    // Bionic static initializer: PTHREAD_COND_INITIALIZER_MONOTONIC_NP has
+    // bit 1 set in the first word; PTHREAD_COND_INITIALIZER is all zeros.
+    let init_word = unsafe { (*c).data[0] };
+    let clock = if (init_word & (1 << 1)) != 0 { COND_CLOCK_MONOTONIC } else { COND_CLOCK_REALTIME };
+    let host = unsafe { alloc_host_cond(clock) };
     if host.is_null() { return std::ptr::null_mut(); }
-    let ret = unsafe { libc::pthread_cond_init(host, std::ptr::null()) };
-    if ret != 0 { unsafe { libc::free(host as *mut c_void) }; return std::ptr::null_mut(); }
     if try_init_payload(c, host as usize) {
-        host
+        host as *mut libc::pthread_cond_t
     } else {
         let existing = load_payload(c) as *mut libc::pthread_cond_t;
-        unsafe { libc::pthread_cond_destroy(host); libc::free(host as *mut c_void); }
+        unsafe { libc::pthread_cond_destroy(&mut (*host).cond); drop(Box::from_raw(host)); }
         existing
     }
+}
+
+unsafe fn host_cond_clock_of(c: *mut libc::pthread_cond_t) -> u32 {
+    (*(c as *const HostCond)).clock
 }
 
 fn to_host_rwlock(r: *const bionic_pthread_rwlock_t) -> *mut libc::pthread_rwlock_t {
@@ -474,25 +533,20 @@ pub unsafe extern "C" fn pthread_mutexattr_gettype(attr: *const bionic_pthread_m
 // ── cond ──
 
 pub unsafe extern "C" fn pthread_cond_init(c: *mut bionic_pthread_cond_t, attr: *const bionic_pthread_condattr_t) -> i32 {
-    let host = libc::malloc(std::mem::size_of::<libc::pthread_cond_t>()) as *mut libc::pthread_cond_t;
-    if host.is_null() { return libc::ENOMEM; }
-    // bionic clock values: 0=REALTIME, 1=MONOTONIC, 7=BOOTTIME; macOS has no
-    // pthread_condattr_setclock so the clock attribute is ignored there
-    #[cfg(not(target_os = "macos"))]
-    let ret = if !attr.is_null() && attr.read().clock != 0 {
-        let ct = if attr.read().clock == 7 { libc::CLOCK_BOOTTIME } else if attr.read().clock == 1 { libc::CLOCK_MONOTONIC } else { libc::CLOCK_REALTIME };
-        let mut host_attr: libc::pthread_condattr_t = std::mem::zeroed();
-        libc::pthread_condattr_init(&mut host_attr);
-        libc::pthread_condattr_setclock(&mut host_attr, ct);
-        let r = libc::pthread_cond_init(host, &host_attr);
-        libc::pthread_condattr_destroy(&mut host_attr);
-        r
+    // bionic default is CLOCK_REALTIME (condattr_init sets clock 0); only an
+    // explicit condattr_setclock / static MONOTONIC_NP initializer requests
+    // monotonic deadlines.
+    let clock = if attr.is_null() {
+        COND_CLOCK_REALTIME
     } else {
-        libc::pthread_cond_init(host, std::ptr::null())
+        match attr.read().clock {
+            COND_CLOCK_MONOTONIC => COND_CLOCK_MONOTONIC,
+            COND_CLOCK_BOOTTIME => COND_CLOCK_BOOTTIME,
+            _ => COND_CLOCK_REALTIME,
+        }
     };
-    #[cfg(target_os = "macos")]
-    let ret = libc::pthread_cond_init(host, std::ptr::null());
-    if ret != 0 { libc::free(host as *mut c_void); return ret as i32; }
+    let host = alloc_host_cond(clock);
+    if host.is_null() { return libc::ENOMEM; }
     store_payload(c, host as usize);
     0
 }
@@ -500,8 +554,9 @@ pub unsafe extern "C" fn pthread_cond_init(c: *mut bionic_pthread_cond_t, attr: 
 pub unsafe extern "C" fn pthread_cond_destroy(c: *mut bionic_pthread_cond_t) -> i32 {
     let v = load_payload(c);
     if !is_initialized(v) { return 0; }
-    let ret = libc::pthread_cond_destroy(v as *mut libc::pthread_cond_t);
-    libc::free(v as *mut c_void);
+    let host = v as *mut HostCond;
+    let ret = libc::pthread_cond_destroy(&mut (*host).cond);
+    drop(Box::from_raw(host));
     store_payload(c, 0);
     ret as i32
 }
@@ -518,12 +573,67 @@ pub unsafe extern "C" fn pthread_cond_signal(c: *mut bionic_pthread_cond_t) -> i
     libc::pthread_cond_signal(to_host_cond(c))
 }
 
+unsafe fn cond_timedwait_with_clock(
+    c: *mut bionic_pthread_cond_t,
+    m: *mut bionic_pthread_mutex_t,
+    clock: u32,
+    ts: *const libc::timespec,
+) -> i32 {
+    let host = to_host_cond(c);
+    if host.is_null() { return libc::EINVAL; }
+    let hclock = host_cond_clock();
+    if ts.is_null() || clock == hclock {
+        return libc::pthread_cond_timedwait(host, to_host_mutex(m), ts);
+    }
+    let mut now_c: libc::timespec = std::mem::zeroed();
+    let mut now_h: libc::timespec = std::mem::zeroed();
+    if libc::clock_gettime(clock_id(clock), &mut now_c) != 0
+        || libc::clock_gettime(clock_id(hclock), &mut now_h) != 0
+    {
+        return libc::pthread_cond_timedwait(host, to_host_mutex(m), ts);
+    }
+    let to_ns = |t: &libc::timespec| -> i128 {
+        t.tv_sec as i128 * 1_000_000_000 + t.tv_nsec as i128
+    };
+    let ts_ns = to_ns(&*ts);
+    let delta = ts_ns - to_ns(&now_c);
+    let target_ns = to_ns(&now_h) + delta;
+    let target = libc::timespec {
+        tv_sec: target_ns.div_euclid(1_000_000_000) as libc::time_t,
+        tv_nsec: target_ns.rem_euclid(1_000_000_000) as _,
+    };
+    libc::pthread_cond_timedwait(host, to_host_mutex(m), &target)
+}
+
 pub unsafe extern "C" fn pthread_cond_timedwait(c: *mut bionic_pthread_cond_t, m: *mut bionic_pthread_mutex_t, ts: *const libc::timespec) -> i32 {
-    libc::pthread_cond_timedwait(to_host_cond(c), to_host_mutex(m), ts)
+    let host = to_host_cond(c);
+    if host.is_null() { return libc::EINVAL; }
+    let clock = host_cond_clock_of(host);
+    cond_timedwait_with_clock(c, m, clock, ts)
+}
+
+// Android extension: always interprets the timeout as CLOCK_MONOTONIC,
+// regardless of how the condition variable was initialized.
+pub unsafe extern "C" fn pthread_cond_timedwait_monotonic_np(c: *mut bionic_pthread_cond_t, m: *mut bionic_pthread_mutex_t, ts: *const libc::timespec) -> i32 {
+    cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts)
+}
+
+pub unsafe extern "C" fn pthread_cond_clockwait(
+    c: *mut bionic_pthread_cond_t,
+    m: *mut bionic_pthread_mutex_t,
+    clock: libc::clockid_t,
+    ts: *const libc::timespec,
+) -> i32 {
+    let clk = match clock {
+        libc::CLOCK_MONOTONIC => COND_CLOCK_MONOTONIC,
+        libc::CLOCK_BOOTTIME => COND_CLOCK_BOOTTIME,
+        _ => COND_CLOCK_REALTIME,
+    };
+    cond_timedwait_with_clock(c, m, clk, ts)
 }
 
 pub unsafe extern "C" fn pthread_condattr_init(attr: *mut bionic_pthread_condattr_t) -> i32 {
-    std::ptr::write(attr, bionic_pthread_condattr_t { shared: 0, clock: 1 });
+    std::ptr::write(attr, bionic_pthread_condattr_t { shared: 0, clock: 0 });
     0
 }
 

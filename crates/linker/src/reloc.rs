@@ -41,6 +41,45 @@ pub fn apply_relocations(
     if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
+/// TEMP DEBUG: dump GOT slot addresses+values for named symbols (JUMP_SLOT/
+/// GLOB_DAT/etc.) so a misbound PLT slot can be observed directly.
+pub fn debug_dump_named_slots(soinfo: &SoInfo, names: &[&str]) {
+    let mut walk = |addr: usize, size: usize, entry: usize, is_rela: bool| {
+        let count = size / entry;
+        for i in 0..count {
+            let eaddr = addr + i * entry;
+            let (r_offset, r_info) = unsafe {
+                if is_rela {
+                    let r = eaddr as *const Rela;
+                    ((*r).r_offset, (*r).r_info)
+                } else {
+                    let r = eaddr as *const Rel;
+                    ((*r).r_offset, (*r).r_info)
+                }
+            };
+            let r_sym = (r_info >> 32) as u32;
+            let r_type = (r_info & 0xffffffff) as u32;
+            let nm = get_sym_name_view(soinfo, r_sym).unwrap_or("");
+            if names.contains(&nm) {
+                let place = (soinfo.base as u64).wrapping_add(r_offset) as usize;
+                let val = unsafe { *(place as *const u64) };
+                eprintln!("LINKDBG slot sym={} type={} r_sym={} place={:#x} val={:#x}",
+                    nm, r_type, r_sym, place, val);
+            }
+        }
+    };
+    if let Some((a, s)) = soinfo.rela {
+        walk(a, s, std::mem::size_of::<Rela>(), true);
+    }
+    if let Some((a, s)) = soinfo.rel {
+        walk(a, s, std::mem::size_of::<Rel>(), false);
+    }
+    if let Some((a, s)) = soinfo.pltrel {
+        let is_rela = soinfo.pltrel_type == RelocType::Rela;
+        walk(a, s, if is_rela { std::mem::size_of::<Rela>() } else { std::mem::size_of::<Rel>() }, is_rela);
+    }
+}
+
 #[repr(C)]
 struct Rela {
     r_offset: u64,

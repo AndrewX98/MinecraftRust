@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 use x11::xlib::*;
 
 use crate::eglut::egl::*;
@@ -218,9 +218,57 @@ pub unsafe extern "C" fn eglutGet(param: i32) -> i32 {
     }
 }
 
+unsafe fn eglut_apply_fullscreen(fullscreen: bool) {
+    let dpy = STATE.display;
+    if dpy.is_null() {
+        return;
+    }
+    let win = match &STATE.current_window {
+        Some(w) => w.xwin,
+        None => return,
+    };
+    let screen = XDefaultScreen(dpy);
+    let root = XRootWindow(dpy, screen);
+    let net_wm_state = XInternAtom(dpy, b"_NET_WM_STATE\0".as_ptr() as *const c_char, 0);
+    let net_wm_state_fullscreen =
+        XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN\0".as_ptr() as *const c_char, 0);
+    let action = if fullscreen { 1 } else { 0 }; // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+
+    // EWMH fullscreen request to the window manager. Without this the window
+    // only flips our internal state and stays tiled/occluded; a hidden
+    // XWayland window stops receiving frame callbacks, blocking Mesa DRI3
+    // eglSwapBuffers in xcb_wait_for_special_event and freezing the game.
+    let mut xev: XEvent = std::mem::zeroed();
+    xev.client_message = XClientMessageEvent {
+        type_: ClientMessage as c_int,
+        serial: 0,
+        send_event: 0,
+        display: dpy,
+        window: win,
+        message_type: net_wm_state,
+        format: 32,
+        data: ClientMessageData::from([
+            action as c_long,
+            net_wm_state_fullscreen as c_long,
+            0,
+            1, // source indication: application
+            0,
+        ]),
+    };
+    XSendEvent(
+        dpy,
+        root,
+        0,
+        (SubstructureRedirectMask | SubstructureNotifyMask) as c_long,
+        &mut xev,
+    );
+    XFlush(dpy);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn eglutToggleFullscreen() {
     STATE.window_fullscreen = if STATE.window_fullscreen == FULLSCREEN { WINDOWED } else { FULLSCREEN };
+    eglut_apply_fullscreen(STATE.window_fullscreen == FULLSCREEN);
 }
 
 #[no_mangle]

@@ -8,6 +8,13 @@ pub unsafe extern "C" fn eglutSetMousePointerLocked(locked: i32) {
     CURSOR_GRABBED = locked != 0;
     RELATIVE_MOVEMENT_ENABLED = locked != 0;
     RELATIVE_MOVEMENT_RAW_MODE = false;
+    // Null-display guard (same reason as eglutWarpMousePointer): under
+    // --window-backend=glfw there is no eglut X display; the statics above
+    // still update but all X calls below are skipped.
+    let dpy = STATE.display;
+    if dpy.is_null() {
+        return;
+    }
     if locked != 0 {
         if let Some(win) = &STATE.current_window {
             RELATIVE_MOVEMENT_LAST_X = win.width / 2;

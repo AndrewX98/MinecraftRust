@@ -327,8 +327,16 @@ pub unsafe extern "C" fn eglutMainLoop() {
 
 #[no_mangle]
 pub unsafe extern "C" fn eglutWarpMousePointer(x: i32, y: i32) {
+    // Null-display guard: under --window-backend=glfw eglut is never
+    // initialized (GLFW owns its own X connection), but a live CursorPos
+    // event can still reach here via the shared window callbacks.
+    // XWarpPointer on a null Display hangs inside Xlib.
+    let dpy = STATE.display;
+    if dpy.is_null() {
+        return;
+    }
     if let Some(win) = &STATE.current_window {
-        XWarpPointer(STATE.display, 0, win.xwin, 0, 0, 0, 0, x as i32, y as i32);
+        XWarpPointer(dpy, 0, win.xwin, 0, 0, 0, 0, x as i32, y as i32);
     }
 }
 

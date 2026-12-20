@@ -145,7 +145,12 @@ unsafe fn write_call_response_body(call_handle: i64, body: &[u8]) {
         return;
     }
     let wf: HcWriteFn = std::mem::transmute(write_fn);
-    wf(call_handle as *mut c_void, body.as_ptr(), body.len(), write_ctx);
+    let hr = wf(call_handle as *mut c_void, body.as_ptr(), body.len(), write_ctx);
+    if hr < 0 {
+        log::error!("HTTP: response body write failed hr={:#x} len={}", hr, body.len());
+    } else {
+        log::debug!("HTTP: response body wrote {} bytes hr={:#x}", body.len(), hr);
+    }
 }
 
 // Response state stored per-instance
@@ -266,8 +271,12 @@ fn call_void_method(env: *mut JNIEnv, obj: jobject, name: &str, sig: &str, args:
     let name_c = std::ffi::CString::new(name).unwrap_or_default();
     let sig_c = std::ffi::CString::new(sig).unwrap_or_default();
     let mid = unsafe { get_mid(env, cls, name_c.as_ptr(), sig_c.as_ptr()) };
-    if !mid.is_null() {
+    if mid.is_null() {
+        log::error!("HTTP: GetMethodID returned null for {}{}", name, sig);
+    } else {
+        log::debug!("HTTP: invoking {} on {:#x}", name, obj as usize);
         unsafe { call(env, obj, mid, args.as_mut_ptr()) };
+        log::debug!("HTTP: returned from {} on {:#x}", name, obj as usize);
     }
 }
 
@@ -378,9 +387,7 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_setHttpUrl(
             }
         }
     }
-    if url_str.contains("playfabapi.com") {
-        log::info!("HTTP setup: url={}", url_str);
-    }
+    log::info!("HTTP setup: self={:#x} url={}", key, url_str);
 }
 
 // com/xbox/httpclient/HttpClientRequest.setHttpMethodAndBody(Ljava/lang/String;JLjava/lang/String;J)V
@@ -510,8 +517,18 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_doRequestAsy
 
     let thread_state = state.clone();
     let self_ptr = self_ as usize;
+    if let Ok(s) = state.lock() {
+        log::info!(
+            "http: doRequestAsync self={:#x} method={} url={} body_len={}",
+            self_ptr,
+            s.method,
+            s.url,
+            s.body.len()
+        );
+    }
 
     std::thread::spawn(move || {
+        log::info!("http: worker start self={:#x}", self_ptr);
         let client = shared_client();
 
         let (url, method, headers, body) = {
@@ -588,6 +605,9 @@ let mut req = client.request(method, &url);
                     .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                     .collect();
                 let resp_body = response.bytes().unwrap_or_default().to_vec();
+                if url.contains("gatherings-secondary") && url.contains("discovery/blob") {
+                    let _ = std::fs::write("/tmp/opencode/gatherings_blob.json", &resp_body);
+                }
                 if url.contains("auth.xboxlive.com") || url.contains("auth.xbox.com") {
                     log::warn!(
                         "HTTP-AUTH <<< {} {} -> {} resp_headers={:?} body={}",
@@ -619,6 +639,20 @@ let mut req = client.request(method, &url);
                 ];
                 call_void_method(env, self_ptr as jobject, "OnRequestCompleted",
                     "(JLcom/xbox/httpclient/HttpClientResponse;)V", &mut args);
+                {
+                    let size_sym = hc_symbol("HCHttpCallResponseGetResponseBodyBytesSize");
+                    if !size_sym.is_null() {
+                        let f: unsafe extern "C" fn(*mut c_void, *mut usize) -> i32 = std::mem::transmute(size_sym);
+                        let mut sz = 0usize;
+                        let hr = f(call_handle as *mut c_void, &mut sz);
+                        if hr != 0 || sz != resp_body_len {
+                            log::error!(
+                                "HTTP: body check failed {} hr={:#x} size={} expected={}",
+                                url, hr, sz, resp_body_len
+                            );
+                        }
+                    }
+                }
                 log::info!("HTTP request: {} {} -> {} ({}ms, body_len={})", method_string, url, status, before.elapsed().as_millis(), resp_body_len);
             }
             Err(e) => {
@@ -697,14 +731,16 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientResponse_getNumHeade
     self_: jobject,
 ) -> jint {
     let key = self_ as usize;
+    let mut n = 0;
     if let Ok(states) = response_states().lock() {
         if let Some(state) = states.get(&key) {
             if let Ok(s) = state.lock() {
-                return s.response_headers.len() as jint;
+                n = s.response_headers.len() as jint;
             }
         }
     }
-    0
+    log::debug!("HTTP: getNumHeaders obj={:#x} -> {}", key, n);
+    n
 }
 
 // com/xbox/httpclient/HttpClientResponse.getHeaderNameAtIndex(I)Ljava/lang/String;
@@ -719,11 +755,13 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientResponse_getHeaderNa
         if let Some(state) = states.get(&key) {
             if let Ok(s) = state.lock() {
                 if let Some((name, _)) = s.response_headers.get(index as usize) {
+                    log::debug!("HTTP: getHeaderNameAtIndex obj={:#x} idx={} -> {}", key, index, name);
                     return new_jstring(env, name);
                 }
             }
         }
     }
+    log::debug!("HTTP: getHeaderNameAtIndex obj={:#x} idx={} -> <missing>", key, index);
     new_jstring(env, "")
 }
 
@@ -739,11 +777,13 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientResponse_getHeaderVa
         if let Some(state) = states.get(&key) {
             if let Ok(s) = state.lock() {
                 if let Some((_, value)) = s.response_headers.get(index as usize) {
+                    log::debug!("HTTP: getHeaderValueAtIndex obj={:#x} idx={} -> {}", key, index, value);
                     return new_jstring(env, value);
                 }
             }
         }
     }
+    log::debug!("HTTP: getHeaderValueAtIndex obj={:#x} idx={} -> <missing>", key, index);
     new_jstring(env, "")
 }
 
@@ -771,14 +811,16 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientResponse_getResponse
     self_: jobject,
 ) -> jint {
     let key = self_ as usize;
+    let mut code = 0;
     if let Ok(states) = response_states().lock() {
         if let Some(state) = states.get(&key) {
             if let Ok(s) = state.lock() {
-                return s.response_code;
+                code = s.response_code;
             }
         }
     }
-    0
+    log::debug!("HTTP: getResponseCode obj={:#x} -> {}", key, code);
+    code
 }
 
 // com/xbox/httpclient/HttpClientResponse.getResponseBodyBytes()V

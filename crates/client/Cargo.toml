@@ -32,15 +32,14 @@ dear-imgui-rs = "0.17"
 dear-imgui-sys = "0.17"
 
 # X11 is only used by the Linux eglut backend (macOS uses platform/macos/*);
-# cpal's macOS backend needs the Apple SDK, so it is also target-gated
+# cpal's macOS backend needs the Apple SDK, so it is also target-gated.
+# GLFW drives the macOS Cocoa backend and the Linux --window-backend=glfw
+# test hatch (same file, platform/macos/game_window.rs); links system libglfw.
+glfw = "0.62"
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 x11 = "2.21"
 cpal = "0.15"
-
-# GLFW/Cocoa window backend for macOS (docs/PORT_MACOS.md Phase 4); links the
-# system libglfw (brew install glfw)
-[target.'cfg(target_os = "macos")'.dependencies]
-glfw = "0.62"
 
 [features]
 perf = ["linker/perf"]

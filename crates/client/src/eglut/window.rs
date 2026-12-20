@@ -287,7 +287,22 @@ pub unsafe extern "C" fn eglutSwapBuffers() {
     let dpy = STATE.egl_dpy;
     let surface = STATE.current_window.as_ref().map(|w| w.surface).unwrap_or(std::ptr::null_mut());
     if !surface.is_null() {
+        // Mesa's DRI3 swap waits in xcb_wait_for_special_event for the
+        // PresentCompleteNotify event on the display's XCB connection. The
+        // event loop polls the same connection through Xlib (XPending /
+        // XNextEvent); if Xlib reads and consumes the Present event while
+        // Mesa waits for it, the render thread blocks forever holding the
+        // game's render mutex and the whole game freezes mid-startup (empty
+        // server list). Serialize the swap with the Xlib event loop via the
+        // display lock so Xlib cannot read the socket during a swap.
+        let xdpy = STATE.display;
+        if !xdpy.is_null() {
+            XLockDisplay(xdpy);
+        }
         eglSwapBuffers(dpy, surface);
+        if !xdpy.is_null() {
+            XUnlockDisplay(xdpy);
+        }
     }
 }
 

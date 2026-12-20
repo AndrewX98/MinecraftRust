@@ -1,7 +1,7 @@
 //! macOS windowing backend: GLFW/Cocoa + desktop OpenGL 4.1 core.
 //!
 //! Phase 4 of docs/PORT_MACOS.md. Mirrors the surface of the Linux
-//! `game_window.rs` exactly (same `#[no_mangle]` exports) so the rest of the
+//! `game_window.rs` exactly (same `#[cfg_attr(target_os = "macos", no_mangle)]` exports) so the rest of the
 //! crate links unchanged, but drives GLFW instead of X11/EGL:
 //!
 //! - GL symbols resolve through `glfwGetProcAddress` (desktop GL), fed to
@@ -178,12 +178,12 @@ unsafe fn create_window(title: &str) -> *mut c_void {
 // Exported surface (matches game_window.rs)
 // ============================================================
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn mc_get_window_token() -> *mut c_void {
     token()
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn mc_create_default_window() -> *mut c_void {
     log::info!("Launcher: Loading gamepad mappings");
     crate::window_callbacks::window_callbacks_load_gamepad_mappings();
@@ -191,7 +191,7 @@ pub unsafe extern "C" fn mc_create_default_window() -> *mut c_void {
     create_window("Minecraft")
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn mc_window_show(_w: *mut c_void) {
     if let Some(lock) = locked() {
         let st = state().unwrap();
@@ -200,18 +200,18 @@ pub unsafe extern "C" fn mc_window_show(_w: *mut c_void) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn fake_looper_window_poll_events(_w: *mut c_void) {
     pump_events();
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn fake_looper_window_start_text_input(_w: *mut c_void) {}
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn fake_looper_window_stop_text_input(_w: *mut c_void) {}
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn game_window_make_current(_w: *mut c_void, active: i32) {
     if let Some(lock) = GLFW_LOCK.lock().ok() {
         if active != 0 {
@@ -237,7 +237,7 @@ unsafe fn drop_context() {
     glfwMakeContextCurrent(std::ptr::null_mut());
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn game_window_swap_buffers(_w: *mut c_void) {
     if let Some(lock) = locked() {
         let st = state().unwrap();
@@ -246,12 +246,12 @@ pub unsafe extern "C" fn game_window_swap_buffers(_w: *mut c_void) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn game_window_get_size(_w: *mut c_void, out_w: *mut i32, out_h: *mut i32) {
     mc_get_window_size(out_w, out_h)
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn mc_get_window_size(out_w: *mut i32, out_h: *mut i32) {
     let mut w = DEFAULT_W;
     let mut h = DEFAULT_H;
@@ -269,12 +269,12 @@ pub unsafe extern "C" fn mc_get_window_size(out_w: *mut i32, out_h: *mut i32) {
     if !out_h.is_null() { *out_h = h; }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutGetWindowSize(out_w: *mut i32, out_h: *mut i32) {
     mc_get_window_size(out_w, out_h)
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn mc_set_clipboard_text(text: *const c_char) {
     if text.is_null() { return; }
     if let Ok(s) = CStr::from_ptr(text).to_str() {
@@ -286,14 +286,14 @@ pub unsafe extern "C" fn mc_set_clipboard_text(text: *const c_char) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub extern "C" fn mc_get_key_from_key_code(_code: i32, _meta_state: i32) -> u32 {
     0
 }
 
 // ── mouse / clipboard / fullscreen (mouse.rs counterparts) ──
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutSetMousePointerLocked(locked_flag: i32) {
     STATE.relative_movement_enabled = locked_flag == POINTER_LOCKED;
     if let Some(lock) = locked() {
@@ -307,7 +307,7 @@ pub unsafe extern "C" fn eglutSetMousePointerLocked(locked_flag: i32) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutWarpMousePointer(x: i32, y: i32) {
     if let Some(lock) = locked() {
         let st = state().unwrap();
@@ -316,12 +316,12 @@ pub unsafe extern "C" fn eglutWarpMousePointer(x: i32, y: i32) {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutSetClipboardText(text: *const c_char) {
     mc_set_clipboard_text(text)
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutRequestPaste() {
     if let Some(lock) = locked() {
         let st = state().unwrap();
@@ -336,7 +336,7 @@ pub unsafe extern "C" fn eglutRequestPaste() {
     }
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutToggleFullscreen() {
     let target_fullscreen;
     {
@@ -371,7 +371,7 @@ pub unsafe extern "C" fn eglutToggleFullscreen() {
     STATE.window_fullscreen = if target_fullscreen { FULLSCREEN } else { WINDOWED };
 }
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn eglutGet(param: i32) -> i32 {
     match param {
         0 => {
@@ -625,15 +625,81 @@ fn cursor_pos() -> (i32, i32) {
     pos
 }
 
-/// GLFW poll + dispatch into the registered callbacks. Main thread only.
+/// GLFW poll + dispatch into the registered callbacks. The event queue is
+/// drained under lock, then dispatched WITHOUT the lock held: handlers such
+/// as MouseButton/Scroll call back into `cursor_pos()`, which takes the
+/// lock — dispatching while holding it self-deadlocks (std Mutex is not
+/// reentrant) and freezes the game thread on the first click.
 pub fn pump_events() {
-    let lock = match locked() { Some(l) => l, None => return };
-    let st = state().unwrap();
-    st.glfw.poll_events();
-    while let Some((_t, event)) = st.events.receive() {
+    let pending: Vec<WindowEventT> = {
+        let lock = match locked() { Some(l) => l, None => return };
+        let st = state().unwrap();
+        st.glfw.poll_events();
+        let mut pending = Vec::new();
+        while let Some((_t, event)) = st.events.receive() {
+            pending.push(event);
+        }
+        drop(lock);
+        pending
+    };
+    for event in pending {
         unsafe { dispatch_event(event) };
     }
-    drop(lock);
+}
+
+/// Clear + readback variant of `smoke_frame` for headless verification:
+/// clears to the color, reads the center pixel while the back buffer is
+/// still valid (before swap), swaps, and returns the byte triple.
+/// Returns None if the GL entry points are unavailable.
+/// Only called from the Linux `--window-backend=glfw` test hatch;
+/// macOS keeps using `smoke_frame`, so its behavior is unchanged.
+pub fn smoke_frame_readback(r: f32, g: f32, b: f32) -> Option<(u8, u8, u8)> {
+    unsafe {
+        let _lock = GLFW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = state() else { return None };
+        type GlClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
+        type GlClear = unsafe extern "C" fn(u32);
+        #[allow(clippy::too_many_arguments)]
+        type GlRead =
+            unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+        let clear_color_fn = st
+            .win
+            .get_proc_address("glClearColor")
+            .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
+        let clear_fn = st
+            .win
+            .get_proc_address("glClear")
+            .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
+        let read_fn = st
+            .win
+            .get_proc_address("glReadPixels")
+            .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
+        if clear_color_fn.is_null() || clear_fn.is_null() || read_fn.is_null() {
+            return None;
+        }
+        st.win.make_current();
+        let clear_color: GlClearColor = std::mem::transmute(clear_color_fn);
+        let clear: GlClear = std::mem::transmute(clear_fn);
+        let read: GlRead = std::mem::transmute(read_fn);
+        const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+        const GL_RGBA: u32 = 0x1908;
+        const GL_UNSIGNED_BYTE: u32 = 0x1401;
+        clear_color(r, g, b, 1.0);
+        clear(GL_COLOR_BUFFER_BIT);
+        let (w, h) = st.win.get_framebuffer_size();
+        let mut px = [0u8; 4];
+        read(
+            w / 2,
+            h / 2,
+            1,
+            1,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            px.as_mut_ptr() as *mut c_void,
+        );
+        st.win.swap_buffers();
+        Some((px[0], px[1], px[2]))
+    }
 }
 
 /// CI smoke helper: clear the framebuffer to a solid color and swap, proving
@@ -642,18 +708,25 @@ pub fn smoke_frame(r: f32, g: f32, b: f32) {
     unsafe {
         let _lock = GLFW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(st) = state() else { return };
-        type GlClear = unsafe extern "C" fn(u32, f32, f32, f32, f32);
+        type GlClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
+        type GlClear = unsafe extern "C" fn(u32);
+        let clear_color_fn = st
+            .win
+            .get_proc_address("glClearColor")
+            .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
         let clear_fn = st
             .win
             .get_proc_address("glClear")
             .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
-        if clear_fn.is_null() {
+        if clear_color_fn.is_null() || clear_fn.is_null() {
             return;
         }
         st.win.make_current();
+        let clear_color: GlClearColor = std::mem::transmute(clear_color_fn);
         let clear: GlClear = std::mem::transmute(clear_fn);
         const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
-        clear(GL_COLOR_BUFFER_BIT, r, g, b, 1.0);
+        clear_color(r, g, b, 1.0);
+        clear(GL_COLOR_BUFFER_BIT);
         st.win.swap_buffers();
     }
 }
@@ -662,7 +735,7 @@ pub fn smoke_frame(r: f32, g: f32, b: f32) {
 // Window creation + GL setup
 // ============================================================
 
-#[no_mangle]
+#[cfg_attr(target_os = "macos", no_mangle)]
 pub unsafe extern "C" fn mc_create_window_and_setup_graphics() {
     log::info!("LAUNCHER: Creating window via GLFW (macOS)");
     let tok = create_window("Minecraft");
