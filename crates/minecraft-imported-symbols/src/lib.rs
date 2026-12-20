@@ -12,6 +12,8 @@ pub const ANDROID_SYMBOLS: &[&str] = &[
     "AAsset_read",
     "AAsset_seek64",
     "AAsset_getLength64",
+    "AAsset_openFileDescriptor64",
+    "AAsset_openFileDescriptor",
     "AAsset_getRemainingLength64",
     "ALooper_pollAll",
     "ALooper_acquire",

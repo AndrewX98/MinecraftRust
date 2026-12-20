@@ -27,6 +27,7 @@ unsafe impl Send for AssetData {}
 struct AAsset {
     data: AssetData,
     offset: i64,
+    path: String,
 }
 
 impl AAsset {
@@ -112,13 +113,17 @@ unsafe extern "C" fn AAssetManager_open(
     if name.is_empty() || name.starts_with('/') {
         return std::ptr::null_mut();
     }
+    let full_path = format!("{}{}", (*amgr).root_dir, name);
     // dedup cache (logical name key)
     if let Some(arc) = ASSET_CACHE.lock().unwrap().get(&name).cloned() {
         if !arc.is_empty() {
-            return Box::into_raw(Box::new(AAsset { data: AssetData::Vec((*arc).clone()), offset: 0 }));
+            return Box::into_raw(Box::new(AAsset {
+                data: AssetData::Vec((*arc).clone()),
+                offset: 0,
+                path: full_path,
+            }));
         }
     }
-    let full_path = format!("{}{}", (*amgr).root_dir, name);
     // mmap large files to avoid copy + page on demand
     let data = match std::fs::metadata(&full_path) {
         Ok(m) if (m.len() as usize) > MMAP_THRESHOLD => {
@@ -153,7 +158,7 @@ unsafe extern "C" fn AAssetManager_open(
             cache.insert(name.clone(), Arc::new(v.clone()));
         }
     }
-    Box::into_raw(Box::new(AAsset { data, offset: 0 }))
+    Box::into_raw(Box::new(AAsset { data, offset: 0, path: full_path }))
 }
 
 fn data_len(d: &AssetData) -> usize {
@@ -265,6 +270,43 @@ unsafe extern "C" fn AAsset_getBuffer(asset: *mut AAsset) -> *const c_void {
     (*asset).as_ptr() as *const c_void
 }
 
+/// Android NDK `AAsset_openFileDescriptor64`. Assets are plain files on disk
+/// here, so hand the caller a real read-only fd plus the asset's offset/length.
+/// The game uses this in 26.71 to mmap large assets.
+unsafe extern "C" fn AAsset_openFileDescriptor64(
+    asset: *mut AAsset,
+    out_start: *mut i64,
+    out_length: *mut i64,
+) -> c_int {
+    if asset.is_null() {
+        return -1;
+    }
+    let a = &*asset;
+    let c_path = match CString::new(a.path.as_str()) {
+        Ok(p) => p,
+        Err(_) => return -1,
+    };
+    let fd = libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return -1;
+    }
+    if !out_start.is_null() {
+        *out_start = 0;
+    }
+    if !out_length.is_null() {
+        *out_length = a.len() as i64;
+    }
+    fd
+}
+
+unsafe extern "C" fn AAsset_openFileDescriptor(
+    asset: *mut AAsset,
+    out_start: *mut i64,
+    out_length: *mut i64,
+) -> c_int {
+    AAsset_openFileDescriptor64(asset, out_start, out_length)
+}
+
 unsafe extern "C" fn AAssetDir_close(asset_dir: *mut AAssetDir) {
     if !asset_dir.is_null() {
         let d = &mut *asset_dir;
@@ -352,6 +394,8 @@ pub unsafe fn mc_register_fake_asset_manager_hooks(map: &mut HashMap<String, *mu
     map.insert("AAsset_getRemainingLength64".to_string(), AAsset_getRemainingLength64 as *mut c_void);
     map.insert("AAsset_getRemainingLength".to_string(), AAsset_getRemainingLength as *mut c_void);
     map.insert("AAsset_getBuffer".to_string(), AAsset_getBuffer as *mut c_void);
+    map.insert("AAsset_openFileDescriptor64".to_string(), AAsset_openFileDescriptor64 as *mut c_void);
+    map.insert("AAsset_openFileDescriptor".to_string(), AAsset_openFileDescriptor as *mut c_void);
     map.insert("AAssetDir_close".to_string(), AAssetDir_close as *mut c_void);
     map.insert("AAssetDir_rewind".to_string(), AAssetDir_rewind as *mut c_void);
     map.insert("AAssetDir_getNextFileName".to_string(), AAssetDir_getNextFileName as *mut c_void);

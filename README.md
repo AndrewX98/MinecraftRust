@@ -79,6 +79,7 @@ If `-dd`/`-dc` are omitted, defaults are the XDG directories (`~/.local/share/mc
 ## Status
 
 * Game loads to main menu (loading bar 100%, main menu renders)
+* Works with Minecraft Bedrock up to **26.71** (tested with 26.71 and 1.26.20)
 * Mouse (relative mode, pointer lock, cursor hide) and keyboard fully working
 
 ### Known Issues
