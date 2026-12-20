@@ -8,6 +8,12 @@ mod fake_audio;
 #[cfg_attr(target_os = "macos", path = "platform/macos/game_window.rs")]
 #[cfg_attr(not(target_os = "macos"), path = "game_window.rs")]
 mod game_window;
+// Linux test hatch for the macOS GLFW backend: same file macOS ships,
+// compiled as a second module with its C exports gated off (see the
+// cfg_attr on no_mangle there). Selected at runtime via --window-backend.
+#[cfg(not(target_os = "macos"))]
+#[path = "platform/macos/game_window.rs"]
+mod glfw_window;
 mod rust_bridge;
 mod jni_support;
 mod file_picker;
@@ -104,6 +110,7 @@ fn main() {
     let cache_dir = util::arg_parser::arg_string(&mut parser, "--cache-dir", "-dc", "Directory to use for cache", "");
     let print_version = util::arg_parser::arg_flag(&mut parser, "--version", "-v", "Print version info");
     let smoke = util::arg_parser::arg_bool(&mut parser, "-smoke", "", "Smoke mode: create the window, hold it 6s, exit (no game files needed)", false);
+    let window_backend = util::arg_parser::arg_string(&mut parser, "--window-backend", "-wb", "Window backend: eglut (default) or glfw (mac-backend test hatch, Linux only)", "eglut");
     let mods = util::arg_parser::arg_string(&mut parser, "--mods", "-m", "Additional directories to load mods from split by ','", "");
 
     let had_help_flag = args.iter().any(|a| a == "-h" || a == "--help");
@@ -133,6 +140,24 @@ fn main() {
     }
 
     log::info!("mcpelauncher-client: starting");
+
+    // Window backend selection (Linux only; macOS is always GLFW).
+    // Must happen before any window is created.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let wb = window_backend.get().to_lowercase();
+        if wb == "glfw" {
+            crate::game_window::set_use_glfw(true);
+            log::info!("window backend: glfw (mac-backend test hatch)");
+        } else {
+            if wb != "eglut" {
+                log::warn!("unknown --window-backend '{wb}', falling back to eglut");
+            }
+            log::info!("window backend: eglut (default)");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let _ = window_backend.get();
 
     // Set up paths — only pass -dd/-dc when explicitly provided.
     // C++ PathHelper defaults to XDG dirs (~/.local/share/mcpelauncher/, ~/.cache/mcpelauncher/).
@@ -211,6 +236,10 @@ fn main() {
             unsafe { crate::game_window::fake_looper_window_poll_events(std::ptr::null_mut()) };
             #[cfg(target_os = "macos")]
             crate::game_window::smoke_frame(1.0, 0.0, 0.0);
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                crate::game_window::smoke_frame(1.0, 0.0, 0.0);
+            }
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
         log::info!("SMOKE: done");
@@ -287,8 +316,14 @@ fn main() {
     perf::span("asset_manager", || startup::create_and_set_global_asset_manager(&assets_dir));
     log::info!("mcpelauncher-client: FakeAssetManager created with root: {}", assets_dir);
 
-    // Resolve game startup symbols
-    let game_create = startup::dlsym(game_handle, "GameActivity_onCreate");
+    // Resolve game startup symbols. Modern versions use the GameActivity
+    // native bootstrap: initializeNativeCode allocates the full GameActivity
+    // struct (0x278 bytes in 26.52, including the embedded callbacks and text
+    // input state), registers the GameActivity JNI methods and calls
+    // GameActivity_onCreate internally. Calling GameActivity_onCreate on a
+    // hand-sized Rust struct crashes 26.52 in GameActivity_setTextInputState
+    // (activity+0x1a8 mutex falls outside the struct).
+    let game_init = startup::dlsym(game_handle, "Java_com_google_androidgamesdk_GameActivity_initializeNativeCode");
     let stbi_load = startup::dlsym(game_handle, "stbi_load_from_memory");
     let stbi_free = startup::dlsym(game_handle, "stbi_image_free");
 
@@ -298,7 +333,7 @@ fn main() {
     // fake_thread_mover_execute_main_thread below.
     // Raw game pointers cross into the helper thread as plain addresses.
     let rust_support_u = rust_support as usize;
-    let game_create_u = game_create as usize;
+    let game_create_u = game_init as usize;
     let stbi_load_u = stbi_load as usize;
     let stbi_free_u = stbi_free as usize;
     let game_thread = std::thread::spawn(move || {

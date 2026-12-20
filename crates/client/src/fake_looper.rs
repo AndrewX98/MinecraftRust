@@ -23,11 +23,12 @@ struct EventEntry {
     ident: i32,
     events: i32,
     data: *mut c_void,
+    callback: *mut c_void,
 }
 
 impl EventEntry {
     const fn invalid() -> Self {
-        EventEntry { fd: 0, ident: -1, events: 0, data: std::ptr::null_mut() }
+        EventEntry { fd: 0, ident: -1, events: 0, data: std::ptr::null_mut(), callback: std::ptr::null_mut() }
     }
     fn is_valid(&self) -> bool {
         self.ident != -1
@@ -49,7 +50,7 @@ struct LooperState {
     window: *mut c_void,
     window_callbacks: *mut c_void,
     input_queue: *mut crate::fake_inputqueue::FakeInputQueue,
-    android_event: EventEntry,
+    android_events: Vec<EventEntry>,
     input_entry: EventEntry,
     text_input: bool,
 }
@@ -77,6 +78,7 @@ thread_local! {
 }
 
 // Matches android/looper.h — NOT -1 (that is ALOOPER_POLL_WAKE).
+const ALOOPER_POLL_CALLBACK: i32 = -2;
 const ALOOPER_POLL_TIMEOUT: i32 = -3;
 
 /// Stable non-null token returned to the game from `ALooper_prepare` (the
@@ -125,6 +127,11 @@ pub fn current_callbacks() -> *mut c_void {
 /// `startup::setup_android_hooks`.
 pub unsafe fn mc_register_fake_looper_hooks(map: &mut HashMap<String, *mut c_void>) {
     map.insert("ALooper_prepare".to_string(), fake_looper_hook_prepare as *mut c_void);
+    map.insert("ALooper_forThread".to_string(), fake_looper_hook_for_thread as *mut c_void);
+    map.insert("ALooper_acquire".to_string(), fake_looper_hook_acquire as *mut c_void);
+    map.insert("ALooper_release".to_string(), fake_looper_hook_release as *mut c_void);
+    map.insert("ALooper_wake".to_string(), fake_looper_hook_wake as *mut c_void);
+    map.insert("ALooper_removeFd".to_string(), fake_looper_hook_remove_fd as *mut c_void);
     map.insert("ALooper_addFd".to_string(), fake_looper_hook_add_fd as *mut c_void);
     map.insert("ALooper_pollAll".to_string(), fake_looper_hook_poll_all as *mut c_void);
     map.insert("ALooper_pollOnce".to_string(), fake_looper_hook_poll_once as *mut c_void);
@@ -136,6 +143,37 @@ pub unsafe fn mc_register_fake_looper_hooks(map: &mut HashMap<String, *mut c_voi
 pub unsafe extern "C" fn fake_looper_hook_prepare() -> *mut c_void {
     prepare_impl()
 }
+
+/// `ALooper_forThread` returns the thread's looper token without preparing it.
+/// The game's `GameActivity_initializeNativeCode` calls this before
+/// `GameActivity_onCreate` (which calls `ALooper_prepare`), so the token must
+/// match the one `prepare_impl` later hands out.
+unsafe extern "C" fn fake_looper_hook_for_thread() -> *mut c_void {
+    ensure_looper_unprepared();
+    &LOOPER_SENTINEL as *const u8 as *mut c_void
+}
+
+unsafe fn ensure_looper_unprepared() {
+    CURRENT.with(|c| {
+        let mut cur = c.borrow_mut();
+        if cur.is_none() {
+            *cur = Some(LooperState {
+                prepared: false,
+                window: std::ptr::null_mut(),
+                window_callbacks: std::ptr::null_mut(),
+                input_queue: std::ptr::null_mut(),
+                android_events: Vec::new(),
+                input_entry: EventEntry::invalid(),
+                text_input: false,
+            });
+        }
+    });
+}
+
+unsafe extern "C" fn fake_looper_hook_acquire(_looper: *mut c_void) {}
+unsafe extern "C" fn fake_looper_hook_release(_looper: *mut c_void) {}
+unsafe extern "C" fn fake_looper_hook_wake(_looper: *mut c_void) {}
+unsafe extern "C" fn fake_looper_hook_remove_fd(_looper: *mut c_void, _fd: i32) -> i32 { 0 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fake_looper_hook_add_fd(
@@ -189,20 +227,26 @@ pub unsafe extern "C" fn fake_looper_on_game_activity_close(_native: *mut c_void
 unsafe fn prepare_impl() -> *mut c_void {
     let (window, queue) = CURRENT.with(|c| {
         let mut cur = c.borrow_mut();
-        if cur.is_some() {
+        if cur.as_ref().is_some_and(|s| s.prepared) {
             panic!("Looper already prepared");
+        }
+        if cur.is_none() {
+            *cur = Some(LooperState {
+                prepared: false,
+                window: std::ptr::null_mut(),
+                window_callbacks: std::ptr::null_mut(),
+                input_queue: std::ptr::null_mut(),
+                android_events: Vec::new(),
+                input_entry: EventEntry::invalid(),
+                text_input: false,
+            });
         }
         let window = initialize_window();
         let queue = crate::fake_inputqueue::mc_fake_input_queue_create();
-        *cur = Some(LooperState {
-            prepared: true,
-            window,
-            window_callbacks: std::ptr::null_mut(),
-            input_queue: queue,
-            android_event: EventEntry::invalid(),
-            input_entry: EventEntry::invalid(),
-            text_input: false,
-        });
+        let state = cur.as_mut().unwrap();
+        state.prepared = true;
+        state.window = window;
+        state.input_queue = queue;
         (window, queue)
     });
 
@@ -247,17 +291,12 @@ unsafe fn initialize_window() -> *mut c_void {
 // --- Rust implementations of addFd, attachInputQueue, pollAll ---
 
 unsafe fn add_fd_impl(fd: i32, ident: i32, events: i32, callback: *mut c_void, data: *mut c_void) -> i32 {
-    if !callback.is_null() {
-        panic!("callback is not supported");
-    }
+    ensure_looper_unprepared();
     CURRENT.with(|c| {
         let mut cur = c.borrow_mut();
         match cur.as_mut() {
             Some(s) => {
-                if s.android_event.is_valid() {
-                    return -1;
-                }
-                s.android_event = EventEntry { fd, ident, events, data };
+                s.android_events.push(EventEntry { fd, ident, events, data, callback });
                 1
             }
             None => -1,
@@ -276,7 +315,7 @@ unsafe fn attach_input_queue_impl(ident: i32, callback: *mut c_void, data: *mut 
                 if s.input_entry.is_valid() {
                     panic!("attachInputQueue already called on this looper");
                 }
-                s.input_entry = EventEntry { fd: -1, ident, events: 0, data };
+                s.input_entry = EventEntry { fd: -1, ident, events: 0, data, callback: std::ptr::null_mut() };
             }
             None => panic!("looper not prepared"),
         }
@@ -335,25 +374,36 @@ unsafe fn poll_all_impl(_timeout: i32, out_fd: *mut i32, out_events: *mut i32, o
         }
     }
 
-    let (ae, ie, queue) = CURRENT.with(|c| {
+    let (events, ie, queue) = CURRENT.with(|c| {
         let cur = c.borrow();
         let s = cur.as_ref();
         (
-            s.map(|s| s.android_event),
+            s.map(|s| s.android_events.clone()).unwrap_or_default(),
             s.map(|s| s.input_entry),
             s.map(|s| s.input_queue),
         )
     });
 
-    // 1. Check android event fd (non-blocking poll with timeout=0)
-    if let Some(ae) = ae {
-        if ae.is_valid() {
-            let mut fds = libc::pollfd {
-                fd: ae.fd,
-                events: ae.events as i16,
-                revents: 0,
-            };
-            if libc::poll(&mut fds, 1, 0) > 0 {
+    // 1. Check android event fds (non-blocking poll with timeout=0).
+    // Callback entries run their callback and keep scanning; entries without
+    // a callback return directly with ident/fd/data (matching FakeLooper).
+    let mut has_callback = false;
+    for ae in &events {
+        if !ae.is_valid() {
+            continue;
+        }
+        let mut fds = libc::pollfd {
+            fd: ae.fd,
+            events: ae.events as i16,
+            revents: 0,
+        };
+        if libc::poll(&mut fds, 1, 0) > 0 {
+            if !ae.callback.is_null() {
+                let cb: unsafe extern "C" fn(i32, i32, *mut c_void) =
+                    std::mem::transmute(ae.callback);
+                cb(ae.fd, ae.events, ae.data);
+                has_callback = true;
+            } else {
                 ae.fill(out_fd, out_data);
                 if !out_events.is_null() {
                     *out_events = fds.revents as i32;
@@ -382,7 +432,11 @@ unsafe fn poll_all_impl(_timeout: i32, out_fd: *mut i32, out_events: *mut i32, o
     if !callbacks.is_null() {
         crate::window_callbacks::window_callbacks_mark_requeue_gamepad(callbacks);
     }
-    ALOOPER_POLL_TIMEOUT
+    if has_callback {
+        ALOOPER_POLL_CALLBACK
+    } else {
+        ALOOPER_POLL_TIMEOUT
+    }
 }
 
 #[cfg(test)]
@@ -397,7 +451,7 @@ mod tests {
                     window: std::ptr::null_mut(),
                     window_callbacks: std::ptr::null_mut(),
                     input_queue: std::ptr::null_mut(),
-                    android_event: EventEntry::invalid(),
+                    android_events: Vec::new(),
                     input_entry: EventEntry::invalid(),
                     text_input: false,
                 });
@@ -414,7 +468,7 @@ mod tests {
     fn event_entry_fill_and_valid() {
         let e = EventEntry::invalid();
         assert!(!e.is_valid());
-        let valid = EventEntry { fd: 7, ident: 5, events: 0, data: 3 as *mut c_void };
+        let valid = EventEntry { fd: 7, ident: 5, events: 0, data: 3 as *mut c_void, callback: std::ptr::null_mut() };
         assert!(valid.is_valid());
         let mut out_fd = -1;
         let mut out_data: *mut c_void = std::ptr::null_mut();
@@ -424,16 +478,17 @@ mod tests {
     }
 
     #[test]
-    fn add_fd_rejects_second() {
+    fn add_fd_appends_events() {
         with_state(|_| {});
         unsafe {
             assert_eq!(add_fd_impl(1, 2, 3, std::ptr::null_mut(), std::ptr::null_mut()), 1);
-            assert_eq!(add_fd_impl(4, 5, 6, std::ptr::null_mut(), std::ptr::null_mut()), -1);
+            assert_eq!(add_fd_impl(4, 5, 6, std::ptr::null_mut(), std::ptr::null_mut()), 1);
         }
         let s = current();
-        assert!(s.android_event.is_valid());
-        assert_eq!(s.android_event.fd, 1);
-        assert_eq!(s.android_event.ident, 2);
+        assert_eq!(s.android_events.len(), 2);
+        assert!(s.android_events[0].is_valid());
+        assert_eq!(s.android_events[0].fd, 1);
+        assert_eq!(s.android_events[0].ident, 2);
     }
 
     #[test]
@@ -467,7 +522,7 @@ mod tests {
         unsafe { crate::fake_inputqueue::mc_fake_input_queue_add_key_event(queue, &key) };
         with_state(|s| {
             s.input_queue = queue;
-            s.input_entry = EventEntry { fd: -1, ident: 42, events: 0, data: 0xdead as *mut c_void };
+            s.input_entry = EventEntry { fd: -1, ident: 42, events: 0, data: 0xdead as *mut c_void, callback: std::ptr::null_mut() };
         });
         let mut out_fd = -99;
         let mut out_data: *mut c_void = std::ptr::null_mut();
@@ -485,9 +540,9 @@ mod tests {
         let key = crate::fake_inputqueue::FakeKeyEvent::new(1, 2, 0);
         unsafe { crate::fake_inputqueue::mc_fake_input_queue_add_key_event(queue, &key) };
         with_state(|s| {
-            s.android_event = EventEntry { fd: -1, ident: 7, events: 0, data: std::ptr::null_mut() };
+            s.android_events.push(EventEntry { fd: -1, ident: 7, events: 0, data: std::ptr::null_mut(), callback: std::ptr::null_mut() });
             s.input_queue = queue;
-            s.input_entry = EventEntry { fd: -1, ident: 9, events: 0, data: std::ptr::null_mut() };
+            s.input_entry = EventEntry { fd: -1, ident: 9, events: 0, data: std::ptr::null_mut(), callback: std::ptr::null_mut() };
         });
         let r = unsafe { poll_all_impl(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
         assert_eq!(r, 9);
@@ -500,7 +555,7 @@ mod tests {
             window: std::ptr::null_mut(),
             window_callbacks: std::ptr::null_mut(),
             input_queue: std::ptr::null_mut(),
-            android_event: EventEntry::invalid(),
+            android_events: Vec::new(),
             input_entry: EventEntry::invalid(),
             text_input: false,
         };

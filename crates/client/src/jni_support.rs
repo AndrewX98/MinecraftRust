@@ -375,20 +375,14 @@ pub unsafe extern "C" fn jni_support_register_natives(
 
 #[no_mangle]
 pub unsafe extern "C" fn jni_support_start_game_with_baron(
-    _s: *mut c_void,
-    game_create_func: *mut c_void,
-    game_activity_ptr: *mut c_void,
-    callbacks_ptr: *mut c_void,
+    s: *mut c_void,
+    game_init_native: *mut c_void,
     asset_manager: *mut c_void,
     stbi_load: *mut c_void,
     stbi_image_free: *mut c_void,
     activity_ref: jobject,
-) {
-    if game_create_func.is_null() { return; }
-    let gameOnCreate: unsafe extern "C" fn(*mut GameActivity, *mut c_void, usize) =
-        std::mem::transmute(game_create_func);
-    let ga = game_activity_ptr as *mut GameActivity;
-    let _cpp_callbacks = callbacks_ptr as *mut GameActivityCallbacks;
+) -> *mut c_void {
+    if game_init_native.is_null() || s.is_null() { return std::ptr::null_mut(); }
 
     // Rust env for ga->env. ga->vm is the Rust VM (jnivm_create_vm below); the
     // game acquires per-thread envs via ga->vm->AttachCurrentThread on the Rust
@@ -432,42 +426,67 @@ pub unsafe extern "C" fn jni_support_start_game_with_baron(
     // Attach game libraries to the Rust JVM (JNI_OnLoad against the Rust VM so the
     // game caches the Rust VM/env for its whole life — replacing the Baron
     // attachLibrary).
-    // TEMP-EXPERIMENT: attachLibrary via Rust VM instead of Baron.
     let rust_vm = jnivm_create_vm();
     rust_attach_library(rust_vm, b"libfmod.so\0" as *const _ as *const c_char);
     rust_attach_library(rust_vm, b"libminecraftpe.so\0" as *const _ as *const c_char);
     rust_attach_library(rust_vm, b"libPlayFabMultiplayer.so\0" as *const _ as *const c_char);
 
-    // Set up GameActivity. ga->vm is the Rust VM (libjnivm-sys) and ga->env the
-    // Rust env — the game caches them and uses ga->vm->AttachCurrentThread for
-    // its whole life.
-    // Rust-owned GameActivityCallbacks — the game will populate these
-    (*ga).callbacks = callbacks_ptr as *mut GameActivityCallbacks;
-    (*ga).vm = rust_vm;
-    (*ga).env = rust_env;
-    (*ga).asset_manager = asset_manager;
-    // MainActivity jobject on the Rust VM (opaque handle passed as `this` to
-    // game natives — GetObjectClass always resolves to java/lang/Object, so the
-    // Baron MainActivity ref is unnecessary here; mirrors C++ activity.get()).
-    (*ga).java_game_activity = activity_ref;
-    (*ga).sdk_version = 32;
-    let internal_path = CString::new("/internal").unwrap();
-    let external_path = CString::new("/external").unwrap();
-    // Leak the CStrings — they need to live for the program's lifetime (matching C++ behavior)
-    let internal_path = internal_path.into_raw();
-    let external_path = external_path.into_raw();
-    (*ga).internal_data_path = internal_path as *const c_char;
-    (*ga).external_data_path = external_path as *const c_char;
+    // Call the game's GameActivity JNI bootstrap (same as upstream
+    // JniSupport::startGame). initializeNativeCode:
+    //   - calls GameActivity_register(env) to register the gamesdk JNI methods,
+    //   - allocates the real full-size GameActivity struct (0x278 bytes on
+    //     26.52, with embedded callbacks at +0x50, text-input state and its
+    //     mutex at +0x1a8),
+    //   - populates vm/env/paths/asset manager and calls GameActivity_onCreate,
+    //   - initializes GameTextInput.
+    // Bypassing it and calling GameActivity_onCreate on a hand-made minimal
+    // struct worked on 1.26.20 but crashed 26.52: GameActivity_setTextInputState
+    // locked the out-of-struct mutex at activity+0x1a8.
+    let env = rust_env;
+    let internal_dir = jni_call!(env, NewStringUTF(b"/internal\0".as_ptr() as *const c_char));
+    let obb_dir = jni_call!(env, NewStringUTF(b"/obb\0".as_ptr() as *const c_char));
+    let external_dir = jni_call!(env, NewStringUTF(b"/external\0".as_ptr() as *const c_char));
+    let saved_state = jni_call!(env, NewByteArray(0));
+    let config_cls = jni_call!(env, FindClass(b"com/google/androidgamesdk/Config\0".as_ptr() as *const c_char));
+    let config_ctor = jni_call!(env, GetMethodID(
+        config_cls,
+        b"<init>\0".as_ptr() as *const c_char,
+        b"()V\0".as_ptr() as *const c_char
+    ));
+    let config = jni_call!(env, NewObject(config_cls, config_ctor));
+
+    let init_native: unsafe extern "C" fn(
+        *mut JNIEnv, jobject, jstring, jstring, jstring, jobject, jbyteArray, jobject,
+    ) -> jlong = std::mem::transmute(game_init_native);
+    eprintln!("=== About to call GameActivity_initializeNativeCode ===");
+    let ga_addr = init_native(
+        env,
+        activity_ref,
+        internal_dir,
+        obb_dir,
+        external_dir,
+        asset_manager,
+        saved_state,
+        config,
+    );
+    eprintln!("=== GameActivity_initializeNativeCode returned {:#x} ===", ga_addr);
+    if ga_addr == 0 {
+        log::error!("GameActivity_initializeNativeCode returned null");
+        return std::ptr::null_mut();
+    }
+    let ga = ga_addr as *mut GameActivity;
+    let callbacks = (*ga).callbacks;
+    if callbacks.is_null() {
+        log::error!("GameActivity callbacks pointer is null after initializeNativeCode");
+        return std::ptr::null_mut();
+    }
+    let support = &mut *(s as *mut JniSupport);
+    support.game_activity = SendPtr(ga);
+    support.game_callbacks = SendPtr(callbacks as *mut GameActivityCallbacks);
 
     // nativeRegisterThis was invoked here on the Baron VM. It is a no-op on both
     // VMs (the Java_* symbol exists nowhere, so both Rust and C++ skip it), so the
     // call is dropped with the Baron chain.
-
-    // Call GameActivity_onCreate — game caches ga->vm/env (Rust VM + Rust env).
-    // Also triggers FakeLooper::prepare → JniSupport::onWindowCreated which sets window.
-    eprintln!("=== About to call gameOnCreate (GameActivity_onCreate) ===");
-    gameOnCreate(ga, std::ptr::null_mut(), 0);
-    eprintln!("=== gameOnCreate returned ===");
 
     // ga->instance was set by the game during onCreate; the Rust JniSupport's
     // game_activity points at this same struct, so event dispatch reads it
@@ -487,8 +506,9 @@ pub unsafe extern "C" fn jni_support_start_game_with_baron(
     };
     eprintln!("=== Rust read window from Rust JniSupport after gameOnCreate: {:p} ===", win);
 
-    // Read callbacks from the Rust-owned GameActivityCallbacks (populated by game during gameOnCreate)
-    let cb = &*(callbacks_ptr as *const GameActivityCallbacks);
+    // Read callbacks from the game-allocated GameActivity (populated by
+    // initializeNativeCode / GameActivity_onCreate).
+    let cb = &*callbacks;
 
     fn fmt_ptr(opt: Option<*const c_void>) -> String {
         match opt {
@@ -522,6 +542,7 @@ pub unsafe extern "C" fn jni_support_start_game_with_baron(
         eprintln!("=== WARNING: onNativeWindowCreated is NULL ===");
     }
     eprintln!("=== Rust callbacks DONE ===");
+    ga as *mut c_void
 }
 
 // ================================================================
@@ -593,63 +614,18 @@ pub unsafe extern "C" fn jni_support_start_game(
 
     // Storage dir is set inside jni_support_start_game_with_baron via path_helper_get_primary_data_directory()
 
-    // Own the GameActivity + GameActivityCallbacks structs in Rust (the game
-    // populates both during GameActivity_onCreate; formerly the C++ JniSupport
-    // owned them and Rust mirrored the pointers). Same #[repr(C)] layout as the
-    // game's NDK structs. Leaked for process lifetime.
-    let ga = Box::into_raw(Box::new(GameActivity {
-        callbacks: std::ptr::null_mut(),
-        vm: std::ptr::null_mut(),
-        env: std::ptr::null_mut(),
-        java_game_activity: std::ptr::null_mut(),
-        internal_data_path: std::ptr::null(),
-        external_data_path: std::ptr::null(),
-        sdk_version: 0,
-        instance: std::ptr::null_mut(),
-        asset_manager: std::ptr::null_mut(),
-        obb_path: std::ptr::null(),
-    }));
-    let callbacks = Box::into_raw(Box::new(GameActivityCallbacks {
-        on_start: None,
-        on_resume: None,
-        on_save_instance_state: None,
-        on_pause: None,
-        on_stop: None,
-        on_destroy: None,
-        on_window_focus_changed: None,
-        on_native_window_created: None,
-        on_native_window_resized: None,
-        on_native_window_redraw_needed: None,
-        on_native_window_destroyed: None,
-        on_configuration_changed: None,
-        on_trim_memory: None,
-        on_touch_event: None,
-        on_key_down: None,
-        on_key_up: None,
-        on_text_input_event: None,
-        on_window_insets_changed: None,
-        on_content_rect_changed: None,
-        on_software_keyboard_visibility_changed: None,
-        on_editor_action: None,
-    }));
-    (*ga).callbacks = callbacks;
-    support.game_activity = SendPtr(ga);
-    support.game_callbacks = SendPtr(callbacks);
-
     // Set the asset manager (FakeAssetManager instance)
     let am = crate::fake_assetmanager::fake_assetmanager_get_instance();
     support.asset_manager = SendPtr(am);
     jnivm_set_asset_manager(am);
 
-    // Combined bridge call: sets up the Rust env (and Baron VM) on the GameActivity,
-    // calls GameActivity_onCreate (the game caches them for its whole life),
-    // populates the Rust-owned callbacks, and dispatches onStart/onNativeWindowCreated.
+    // Combined bridge call: calls the game's GameActivity initializeNativeCode
+    // (which allocates/populates the real GameActivity struct and invokes
+    // GameActivity_onCreate) and dispatches onStart/onNativeWindowCreated.
     log::info!("jni_support: calling jni_support_start_game_with_baron...");
-    jni_support_start_game_with_baron(
-        _cpp_support,
+    let _ga = jni_support_start_game_with_baron(
+        s,
         game_create,
-        ga as *mut c_void,
-        callbacks as *mut c_void,
         am,
         stbi_load,
         stbi_image_free,
