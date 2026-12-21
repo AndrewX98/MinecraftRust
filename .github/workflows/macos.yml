@@ -2,6 +2,11 @@ name: build
 
 on:
   workflow_dispatch:
+    inputs:
+      run_game:
+        description: 'Download Bedrock APK and run the real game (arm64, software GL)'
+        type: boolean
+        default: true
 
 env:
   # keep CI output clean; local builds still show diagnostics
@@ -98,6 +103,76 @@ jobs:
           name: client-${{ matrix.arch }}
           path: target/${{ matrix.arch }}/release/client
           if-no-files-found: error
+
+      # ── optional full-game run (arm64 only, Apple Software Renderer) ──
+      # The APK is cached at ~1 GB in the repo Actions cache (keyed by
+      # version/ABI); first run downloads+unzips, later runs restore from cache.
+      - name: Cache game APK (26.71.1 arm64-v8a)
+        if: matrix.march == 'arm64' && inputs.run_game
+        id: game-apk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mcpelauncher-ci/minecraft-1.26.71.1-arm64-v8a.apk
+          key: mc-apk-26.71.1-arm64-v8a-v1
+
+      - name: Download game APK
+        if: matrix.march == 'arm64' && inputs.run_game && steps.game-apk-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/mcpelauncher-ci
+          apk=~/.cache/mcpelauncher-ci/minecraft-1.26.71.1-arm64-v8a.apk
+          curl -fL --retry 3 --retry-delay 5 -o "$apk" \
+            "https://dl.minecraftandroid.net/minecraft-pe/1-26-71-1/minecraft-1.26.71.1-arm64-v8a.apk"
+          unzip -tq "$apk" | tail -1
+
+      - name: Extract game files
+        if: matrix.march == 'arm64' && inputs.run_game
+        run: |
+          rm -rf "$RUNNER_TEMP/mc-game"
+          unzip -q ~/.cache/mcpelauncher-ci/minecraft-1.26.71.1-arm64-v8a.apk -d "$RUNNER_TEMP/mc-game"
+          test -f "$RUNNER_TEMP/mc-game/lib/arm64-v8a/libminecraftpe.so"
+          du -sh "$RUNNER_TEMP/mc-game"
+
+      - name: Full game run (arm64, software GL)
+        if: matrix.march == 'arm64' && inputs.run_game
+        continue-on-error: true
+        env:
+          DYLD_LIBRARY_PATH: /usr/local/lib
+          RUST_LOG: info
+          MCPELAUNCHER_CAPTURE_FRAME: ${{ runner.temp }}/game.png
+          MCPELAUNCHER_CAPTURE_AFTER_MS: "30000"
+          MCPELAUNCHER_CAPTURE_INTERVAL_MS: "20000"
+          MCPELAUNCHER_CAPTURE_MAX: "4"
+        run: |
+          mkdir -p ~/.local/share/mcpelauncher ~/.cache/mcpelauncher
+          ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
+            > "$RUNNER_TEMP/game.log" 2>&1 &
+          PID=$!
+          for i in $(seq 1 110); do
+            kill -0 $PID 2>/dev/null || break
+            sleep 1
+          done
+          kill $PID 2>/dev/null || true
+          sleep 1
+          kill -9 $PID 2>/dev/null || true
+          wait $PID 2>/dev/null || true
+          tail -120 "$RUNNER_TEMP/game.log"
+          ls -la "$RUNNER_TEMP"/game*.png
+
+      - name: Upload game log
+        if: always() && matrix.march == 'arm64' && inputs.run_game
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-log-arm64
+          path: ${{ runner.temp }}/game.log
+          if-no-files-found: warn
+
+      - name: Upload game screenshots
+        if: always() && matrix.march == 'arm64' && inputs.run_game
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-screenshots-arm64
+          path: ${{ runner.temp }}/game*.png
+          if-no-files-found: warn
 
   linux-x86_64:
     name: Linux x86_64

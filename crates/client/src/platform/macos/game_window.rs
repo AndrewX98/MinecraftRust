@@ -48,6 +48,56 @@ static GLFW_LOCK: Mutex<()> = Mutex::new(());
 /// Set once `mc_create_window_and_setup_graphics` ran successfully.
 static WINDOW_READY: AtomicBool = AtomicBool::new(false);
 
+/// Env-driven in-game framebuffer capture (used by CI to screenshot the real
+/// game running under the software renderer). Configured from
+/// `MCPELAUNCHER_CAPTURE_FRAME` (output path) plus optional
+/// `MCPELAUNCHER_CAPTURE_AFTER_MS` (default 30000),
+/// `MCPELAUNCHER_CAPTURE_INTERVAL_MS` (default 0 = capture once) and
+/// `MCPELAUNCHER_CAPTURE_MAX` (default 1, or 4 when an interval is set).
+struct CaptureCfg {
+    path: String,
+    after_ms: u64,
+    interval_ms: u64,
+    max: u32,
+}
+
+fn capture_cfg() -> Option<&'static CaptureCfg> {
+    static CFG: std::sync::OnceLock<Option<CaptureCfg>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let path = std::env::var("MCPELAUNCHER_CAPTURE_FRAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
+        let env_u64 = |name: &str, default: u64| -> u64 {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default)
+        };
+        let interval_ms = env_u64("MCPELAUNCHER_CAPTURE_INTERVAL_MS", 0);
+        let max = env_u64("MCPELAUNCHER_CAPTURE_MAX", if interval_ms > 0 { 4 } else { 1 }) as u32;
+        Some(CaptureCfg {
+            path,
+            after_ms: env_u64("MCPELAUNCHER_CAPTURE_AFTER_MS", 30_000),
+            interval_ms,
+            max: max.max(1),
+        })
+    })
+    .as_ref()
+}
+
+fn numbered_capture_path(base: &str, idx: u32, total: u32) -> String {
+    if total <= 1 {
+        return base.to_string();
+    }
+    match base.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}-{}{}", &base[..dot], idx + 1, &base[dot..]),
+        _ => format!("{}-{}", base, idx + 1),
+    }
+}
+
+static CAPTURE_STATE: Mutex<(Option<std::time::Instant>, u32)> = Mutex::new((None, 0));
+static SWAP_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn locked() -> Option<std::sync::MutexGuard<'static, ()>> {
     if STATE_PTR.load(Ordering::Acquire).is_null() {
         return None;
@@ -269,8 +319,142 @@ unsafe fn drop_context() {
 pub unsafe extern "C" fn game_window_swap_buffers(_w: *mut c_void) {
     if let Some(lock) = locked() {
         let st = state().unwrap();
+        let n = SWAP_COUNT.fetch_add(1, Ordering::Relaxed);
+        if n < 3 || n % 60 == 59 {
+            log::info!("SWAP: frame {}", n + 1);
+        }
+        maybe_capture_game_frame(st);
         st.win.swap_buffers();
         drop(lock);
+    }
+}
+
+/// Grab a screenshot from the game's back buffer (before present) when
+/// `MCPELAUNCHER_CAPTURE_FRAME` is set. Called from the render thread inside
+/// `game_window_swap_buffers`, so the game's GL context is current and holds
+/// the freshly rendered frame.
+unsafe fn maybe_capture_game_frame(st: &mut GlfwState) {
+    let Some(cfg) = capture_cfg() else { return };
+    let mut cap = match CAPTURE_STATE.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if cap.1 >= cfg.max {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let due = match cap.0 {
+        Some(d) => d,
+        None => {
+            let d = now + std::time::Duration::from_millis(cfg.after_ms);
+            cap.0 = Some(d);
+            d
+        }
+    };
+    if now < due {
+        return;
+    }
+    let path = numbered_capture_path(&cfg.path, cap.1, cfg.max);
+    if let Some((w, h, pixels)) = read_current_framebuffer(st) {
+        let ok = save_rgba_png(&path, w, h, &pixels);
+        log::info!("CAPTURE: frame {} {}x{} -> {} ({})", cap.1 + 1, w, h, path, ok);
+    } else {
+        log::warn!("CAPTURE: framebuffer read failed");
+    }
+    cap.1 += 1;
+    cap.0 = if cfg.interval_ms > 0 {
+        Some(now + std::time::Duration::from_millis(cfg.interval_ms))
+    } else {
+        Some(now + std::time::Duration::from_secs(86_400))
+    };
+}
+
+/// Read the currently bound framebuffer (default back buffer if none is bound)
+/// as RGBA8. Must be called with the GL context current (GLFW_LOCK held).
+unsafe fn read_current_framebuffer(st: &mut GlfwState) -> Option<(i32, i32, Vec<u8>)> {
+    type GlRead = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+    type GlPixelStorei = unsafe extern "C" fn(u32, i32);
+    type GlGetIntegerv = unsafe extern "C" fn(u32, *mut i32);
+    type GlReadBuffer = unsafe extern "C" fn(u32);
+    let read_fn = st
+        .win
+        .get_proc_address("glReadPixels")
+        .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
+    if read_fn.is_null() {
+        return None;
+    }
+    st.win.make_current();
+    if let Some(p) = st.win.get_proc_address("glPixelStorei") {
+        let pack: GlPixelStorei = std::mem::transmute(p as usize);
+        pack(0x0D05, 1); // GL_PACK_ALIGNMENT
+    }
+    // If the default framebuffer is bound, explicitly select GL_BACK. If the
+    // game left an FBO bound, read from its current read attachment instead.
+    let mut fbo: i32 = 0;
+    if let Some(p) = st.win.get_proc_address("glGetIntegerv") {
+        let get: GlGetIntegerv = std::mem::transmute(p as usize);
+        get(0x8CAA, &mut fbo); // GL_READ_FRAMEBUFFER_BINDING
+    }
+    if fbo == 0 {
+        if let Some(p) = st.win.get_proc_address("glReadBuffer") {
+            let rb: GlReadBuffer = std::mem::transmute(p as usize);
+            rb(0x0405); // GL_BACK
+        }
+    }
+    let (w, h) = st.win.get_framebuffer_size();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let read: GlRead = std::mem::transmute(read_fn);
+    read(
+        0,
+        0,
+        w,
+        h,
+        0x1908, // GL_RGBA
+        0x1401, // GL_UNSIGNED_BYTE
+        pixels.as_mut_ptr() as *mut c_void,
+    );
+    Some((w, h, pixels))
+}
+
+/// Flip GL's bottom-up RGBA8 buffer to top-down and write a PNG file.
+fn save_rgba_png(path: &str, w: i32, h: i32, pixels: &[u8]) -> bool {
+    if w <= 0 || h <= 0 || pixels.len() < (w * h * 4) as usize {
+        return false;
+    }
+    let w4 = w * 4;
+    let mut flipped = vec![0u8; pixels.len()];
+    for y in 0..h {
+        let src = ((h - 1 - y) * w4) as usize;
+        let dst = (y * w4) as usize;
+        flipped[dst..dst + w4 as usize]
+            .copy_from_slice(&pixels[src..src + w4 as usize]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = match enc.write_header() {
+            Ok(wr) => wr,
+            Err(e) => {
+                log::warn!("SMOKE-GL: PNG header failed: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = writer.write_image_data(&flipped) {
+            log::warn!("SMOKE-GL: PNG encode failed: {e}");
+            return false;
+        }
+    }
+    match std::fs::write(path, &out) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("SMOKE-GL: writing {path} failed: {e}");
+            false
+        }
     }
 }
 
@@ -808,39 +992,7 @@ pub fn smoke_screenshot(path: &str, r: f32, g: f32, b: f32) -> bool {
             pixels.as_mut_ptr() as *mut c_void,
         );
         st.win.swap_buffers();
-
-        // GL row 0 is the bottom row; PNG wants the top row first.
-        let mut flipped = vec![0u8; pixels.len()];
-        for y in 0..h {
-            let src = ((h - 1 - y) * w4) as usize;
-            let dst = (y * w4) as usize;
-            flipped[dst..dst + w4 as usize]
-                .copy_from_slice(&pixels[src..src + w4 as usize]);
-        }
-        let mut out = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut writer = match enc.write_header() {
-                Ok(wr) => wr,
-                Err(e) => {
-                    log::warn!("SMOKE-GL: PNG header failed: {e}");
-                    return false;
-                }
-            };
-            if let Err(e) = writer.write_image_data(&flipped) {
-                log::warn!("SMOKE-GL: PNG encode failed: {e}");
-                return false;
-            }
-        }
-        match std::fs::write(path, &out) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("SMOKE-GL: writing {path} failed: {e}");
-                false
-            }
-        }
+        save_rgba_png(path, w, h, &pixels)
     }
 }
 
