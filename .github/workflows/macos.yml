@@ -129,7 +129,8 @@ jobs:
           MCPELAUNCHER_CAPTURE_MAX: "4"
         run: |
           mkdir -p ~/.local/share/mcpelauncher ~/.cache/mcpelauncher
-          ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
+          lldb --batch -o "run" -k "thread backtrace all" -k "quit" \
+            -- ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
             > "$RUNNER_TEMP/game.log" 2>&1 &
           PID=$!
           for i in $(seq 1 110); do

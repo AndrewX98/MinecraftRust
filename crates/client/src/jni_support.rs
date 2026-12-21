@@ -119,7 +119,8 @@ unsafe fn rust_attach_library(vm: *mut JavaVM, path: *const c_char) -> bool {
     };
     let f: unsafe extern "C" fn(*mut JavaVM, *mut c_void) -> i32 = std::mem::transmute(onload);
     log::info!("rust_attach_library: calling JNI_OnLoad for '{}' (vm={:p})", name, vm);
-    f(vm, std::ptr::null_mut());
+    let ret = f(vm, std::ptr::null_mut());
+    log::info!("rust_attach_library: JNI_OnLoad for '{}' returned {}", name, ret);
     true
 }
 

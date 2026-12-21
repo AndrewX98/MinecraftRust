@@ -539,7 +539,7 @@ fn load_library_internal(
                         let other_count = errs.len() - sym_count;
                         if sym_count > 0 {
                             log::warn!("linker: {} unresolved symbols in {} ({} other errors)", sym_count, name, other_count);
-                            if sym_count <= 64 {
+                            if sym_count <= 200 {
                                 for e in &errs {
                                     if let reloc::RelocError::SymbolNotFound(sym) = e {
                                         log::warn!("linker: unresolved symbol in {}: {}", name, sym);
@@ -1952,7 +1952,7 @@ fn load_library_internal_no_ctors(
             if sym_count > 0 {
                 log::warn!("linker: {} unresolved symbols in {} ({} other errors)", sym_count, name, other_count);
                 // Log individual names for small failure sets (game lib is ~18 when healthy).
-                if sym_count <= 64 {
+                if sym_count <= 200 {
                     for e in &errs {
                         if let reloc::RelocError::SymbolNotFound(sym) = e {
                             log::warn!("linker: unresolved symbol in {}: {}", name, sym);
