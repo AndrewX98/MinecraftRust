@@ -1,14 +1,19 @@
 # Port: macOS support
 
-**Status: PHASE 0 DONE ✅** — goal is *playable on Mac* (reaches main menu, mouse/keyboard), both
-architectures (`aarch64-apple-darwin` primary, `x86_64-apple-darwin` cross-built on the M1 CI
-runner since GitHub retired the macos-13 Intel image).
+**Status: software-GL smoke verified in CI ✅** — goal is *playable on Mac* (reaches main menu,
+mouse/keyboard), both architectures (`aarch64-apple-darwin` primary, `x86_64-apple-darwin`
+cross-built on the M1 CI runner since GitHub retired the macos-13 Intel image).
 Development happens on Linux; verification via cross-compile checks + GitHub Actions macOS
 runners (see [Testing from Linux](#testing-from-linux)).
 
-**Verified**: `aarch64-apple-darwin` debug build compiles *and links* on a real M1 runner
-(run 32518969187, commit e9d9891) after fixing 9 glibc-only symbols in libc-shim.
-CI workflow `.github/workflows/macos.yml` — manual dispatch only, release-only, jobs:
+**Verified**: both macOS builds compile and link on real Apple toolchains, and the arm64 runner
+creates a GLFW/Cocoa window, gets a 4.1-core context from the **Apple Software Renderer**,
+reads back the rendered center pixel and uploads the frame as a PNG artifact (`smoke-screenshot-arm64`).
+Two things make that work: `tools/glfw-3.4-nsgl-software-fallback.patch` (retry NSGL pixel-format
+creation without `NSOpenGLPFAAccelerated`) and linking that CI-built GLFW instead of the crate's
+default prebuilt static GLFW (`glfw` with `default-features = false`, feature `dynamic-link` on macOS).
+
+CI workflow `.github/workflows/macos.yml` — manual dispatch only, jobs:
 macOS arm64 / macOS x86_64 (cross-built) / Linux x86_64.
 
 Upstream reference: `mcpelauncher-manifest` builds on macOS today — every item below cites
@@ -119,12 +124,12 @@ What remains:
 | Tier | Method | What it proves |
 |------|--------|----------------|
 | 1 | `cargo check --target {aarch64,x86_64}-apple-darwin` locally | type/API portability, fast iteration (~free) |
-| 2 | GitHub Actions `macos-15` runner (M1): release build of both arches + smoke launch (`MCPELAUNCHER_SMOKE_SECS`, log artifact) | full build+link on real Apple toolchain; boot integrity through linker/hooks |
-| 2x | ~~CI screenshots~~ **not viable**: the virtualized M1 runners expose no OpenGL renderer (`NSGL: Failed to find a suitable pixel format` for every context version incl. legacy) — verified empirically, run logs 2026-08-21 | — |
-| 3 | `sickcodes/docker-osx` QEMU/KVM VM locally | interactive screen, but software-GL only (no Metal in a VM), slow, and against Apple's EULA on non-Apple hardware |
-| 4 | any real/borrowed Mac (Screen Sharing/VNC from Remmina) | final validation incl. rendering — the only way to see the game draw |
+| 2 | GitHub Actions `macos-15` runner (M1): release build of both arches + `-smoke` run (creates a real Cocoa/GLFW window, logs `GL_RENDERER`, reads back center pixel `(255,0,0)`, uploads `smoke.png`) | full build+link on Apple toolchain; window creation + real GL rendering via Apple Software Renderer (OpenGL 4.1, CPU-slow) |
+| 2x | ~~hardware-GL/performance on CI~~: runners have no accelerated renderer; screenshots are CPU-rendered smoke frames, not gameplay | — |
+| 3 | `sickcodes/docker-osx` QEMU/KVM VM locally | interactive screen, software-GL only (no Metal in a VM), slow, and against Apple's EULA on non-Apple hardware |
+| 4 | any real/borrowed Mac (Screen Sharing/VNC from Remmina) or bare-metal cloud Mac | final validation incl. hardware GL/Metal performance + full gameplay |
 
-Practical loop while developing: Tier 1 for code, Tier 2b for eyes-on.
+Practical loop while developing: Tier 1 for code, Tier 2 for boot + rendered-pixel proof, Tier 4 for gameplay.
 
 ## Risks
 
