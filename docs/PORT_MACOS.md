@@ -16,6 +16,32 @@ default prebuilt static GLFW (`glfw` with `default-features = false`, feature `d
 CI workflow `.github/workflows/macos.yml` — manual dispatch only, jobs:
 macOS arm64 / macOS x86_64 (cross-built) / Linux x86_64.
 
+**Full game verified in CI (`run_game=true`, `runner=macos-15`) ✅** — the arm64 job downloads/
+caches the 1.26.71.1 APK, loads `libminecraftpe.so` through the Rust linker, renders the real
+Bedrock login/UI screen under the Apple Software Renderer and uploads `game-*.png` captures
+(from the in-game `glReadPixels` path configured by `MCPELAUNCHER_CAPTURE_FRAME`). Fixes needed
+to get there on macOS arm64:
+
+- **Linker / loader**: MAP_JIT + 16 KiB host-page load-bias shift for 4 KiB-aligned ELFs; skip
+  per-segment mprotect and GNU_RELRO re-protect on arm64 (RO/RELRO pages share 16 KiB pages
+  with live writable data). Redirect Bionic `mrs tpidr_el0` to `tpidrro_el0`; redirect V8's
+  `CpuFeatures::FlushICache` (`mrs ctr_el0`, which traps with `EXC_BAD_INSTRUCTION`) to
+  `sys_icache_invalidate`. `mprotect`/`mmap` with `PROT_WRITE|PROT_EXEC` (V8 code write scopes)
+  are sanitized to `PROT_READ|PROT_WRITE` because macOS rejects RWX without `MAP_JIT`.
+- **libc-shim**: Bionic→Darwin mmap/mprotect/signal/sigaction and raw `syscall(SYS_futex)`
+  emulation; kqueue-backed `epoll` preserves `epoll_event.data` and level-triggered semantics
+  (needed by WebRTC's `PhysicalSocketServer`).
+- **GL (Apple Software Renderer 4.1)**: `glBindImageTexture` stub raises `GL_INVALID_ENUM` via
+  invalid `glEnable` so the game's image/SSBO probe reports unsupported; alias
+  `glBlitFramebufferANGLE`→`glBlitFramebuffer` and
+  `glRenderbufferStorageMultisampleANGLE`→`glRenderbufferStorageMultisample`; rewrite GLSL
+  `#version 300/310/320 es` to `#version 410` (supporting concatenated strings and NULL
+  lengths); leave optional unsupported pointers NULL where the game derives capability flags.
+- **Audio**: FAudio/FMOD's AAudio backend needs a real stream state machine
+  (`OPEN→STARTED→STOPPED→CLOSED`) and `AAudioStream_waitForStateChange` returning
+  `AAUDIO_ERROR_TIMEOUT` on timeout, plus `AAudioStreamBuilder_setChannelMask` (FMOD init still
+  reports error 28 in CI due to no audio device, which the game tolerates).
+
 Upstream reference: `mcpelauncher-manifest` builds on macOS today — every item below cites
 the C++ file it was derived from.
 

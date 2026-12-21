@@ -1492,10 +1492,6 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
         let relro_info = lib.soinfo.pt_gnu_relro;
         (has_init, has_init_array, relro_info, lib.soinfo.base)
     };
-    if name.contains("minecraftpe") {
-        let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
-        eprintln!("LINKDBG table before init: {:#x}", slot);
-    }
     if !has_init && !has_init_array {
         log::info!("linker: no init functions for '{}'", name);
         return true;
@@ -1533,10 +1529,6 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
     };
     log::info!("linker: init functions done for '{}' (init={:#x?}, init_array_size={:?})",
                name, init_addr, init_array_len);
-    if name.contains("minecraftpe") {
-        let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
-        eprintln!("LINKDBG table after init: {:#x}", slot);
-    }
     // Re-apply RELRO read-only (skipped on macOS arm64: host 16 KiB pages
     // can mix RELRO tail with the next writable segment; see loader note).
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -1550,10 +1542,6 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
         };
         let err = std::io::Error::last_os_error();
         log::info!("linker: re-applied RELRO read-only for '{}' (rc={} err={:?})", name, rc, err);
-        if name.contains("minecraftpe") {
-            let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
-            eprintln!("LINKDBG table after relro: {:#x}", slot);
-        }
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let _ = relro_info;
@@ -1995,18 +1983,6 @@ fn load_library_internal_no_ctors(
                     }
                 }
             }
-        }
-        // TEMP DEBUG: verify GOT slots for suspect symbols right after relocate.
-        if name.contains("minecraftpe") {
-            reloc::debug_dump_named_slots(&loaded.soinfo,
-                &["strerror", "pthread_mutex_lock", "pthread_mutex_unlock", "write", "__errno"]);
-            for n in ["strerror", "pthread_mutex_lock"] {
-                eprintln!("LINKDBG resolve({}) = {:x?}", n, resolve(n));
-            }
-            let b = loaded.soinfo.base;
-            let slots = unsafe { std::slice::from_raw_parts((b + 0x1407f580) as *const u64, 2) };
-            eprintln!("LINKDBG table after reloc: [{:#x}, {:#x}] expect [{:#x}, {:#x}]",
-                slots[0], slots[1], b + 0x137d82bc, b + 0x137d82c4);
         }
         // Restore per-segment protections (text -> r-x, data -> rw-, etc.).
         // On macOS arm64 the 16 KiB host page granularity + 4 KiB load-bias shift

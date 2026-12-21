@@ -108,7 +108,7 @@ unsafe fn patch_apple_tpidr_and_flush(seg_start: usize, seg_memsz: usize) {
                         std::ptr::write_unaligned(p.add(i), 0xaa1f_03e0); // mov x0, xzr
                     }
                     other => {
-                        log::warn!(
+                        log::debug!(
                             "linker: mac arm64: unpatched inline Linux syscall {} at {:#x}",
                             other, seg_start + i * 4
                         );

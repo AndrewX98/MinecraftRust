@@ -151,7 +151,7 @@ unsafe fn install_sigaction(sig: i32, act: *const BionicSigaction, oact: *mut Bi
         std::ptr::null()
     } else {
         let b = std::ptr::read_unaligned(act);
-        log::info!("shim sigaction(sig={} host={} flags={:#x} handler={:#x})",
+        log::debug!("shim sigaction(sig={} host={} flags={:#x} handler={:#x})",
             sig, hsig, b.sa_flags, b.sa_handler);
         new_ha.sa_sigaction = b.sa_handler;
         new_ha.sa_mask = bionic_mask_to_host(b.sa_mask);
