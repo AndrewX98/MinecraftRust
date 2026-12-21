@@ -89,14 +89,26 @@ pub unsafe extern "C" fn shim_swprintf(wcs: *mut i32, maxlen: usize, fmt: *const
     vswprintf(wcs, maxlen, fmt, ap)
 }
 
-pub unsafe extern "C" fn shim_syscall(number: c_long, mut args: ...) -> c_long {
-    let a1 = unsafe { args.next_arg::<c_long>() };
-    let a2 = unsafe { args.next_arg::<c_long>() };
-    let a3 = unsafe { args.next_arg::<c_long>() };
-    let a4 = unsafe { args.next_arg::<c_long>() };
-    let a5 = unsafe { args.next_arg::<c_long>() };
-    let a6 = unsafe { args.next_arg::<c_long>() };
-    libc::syscall(number as _, a1, a2, a3, a4, a5, a6) as c_long
+// Android's libc `syscall` is variadic, but both guest and host ABIs pass the
+// six syscall arguments in registers under a *fixed* signature; declaring it
+// variadic in Rust on Apple arm64 would expect arguments on the stack instead.
+pub unsafe extern "C" fn shim_syscall(
+    number: c_long,
+    a1: c_long,
+    a2: c_long,
+    a3: c_long,
+    a4: c_long,
+    a5: c_long,
+    a6: c_long,
+) -> c_long {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        crate::linux_syscall::dispatch(number, a1, a2, a3, a4, a5, a6)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        libc::syscall(number as _, a1 as c_long, a2 as c_long, a3 as c_long, a4 as c_long, a5 as c_long, a6 as c_long) as c_long
+    }
 }
 
 unsafe fn update_errno(ret: c_int) -> c_int {

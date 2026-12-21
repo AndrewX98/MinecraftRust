@@ -26,6 +26,9 @@ pub mod misc;
 pub mod epoll_kqueue;
 pub mod path_rewrite;
 pub mod variadic;
+pub mod futex;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod linux_syscall;
 
 use std::ffi::c_int;
 use std::ffi::c_void;
