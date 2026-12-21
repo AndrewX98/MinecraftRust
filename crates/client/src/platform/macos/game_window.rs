@@ -70,6 +70,33 @@ fn token() -> *mut c_void {
     STATE_PTR.load(Ordering::Acquire) as *mut c_void
 }
 
+/// Log the GL strings of the current context so CI logs show whether the
+/// context landed on real hardware ("Apple M1", "Apple M3 Pro") or the
+/// virtualized-runner fallback ("Apple Software Renderer").
+unsafe fn log_gl_info(win: &mut glfw::PWindow) {
+    let Some(get_proc) = win.get_proc_address("glGetString") else {
+        log::warn!("[game_window-macos] glGetString unavailable");
+        return;
+    };
+    let get_string: unsafe extern "C" fn(u32) -> *const c_char =
+        std::mem::transmute(get_proc as usize);
+    let read = |name: u32| -> String {
+        let ptr = get_string(name);
+        if ptr.is_null() {
+            "<null>".to_string()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    };
+    log::info!(
+        "[game_window-macos] GL vendor='{}' renderer='{}' version='{}' glsl='{}'",
+        read(0x1F00), // GL_VENDOR
+        read(0x1F01), // GL_RENDERER
+        read(0x1F02), // GL_VERSION
+        read(0x8B8C), // GL_SHADING_LANGUAGE_VERSION
+    );
+}
+
 const DEFAULT_W: i32 = 1200;
 const DEFAULT_H: i32 = 800;
 
@@ -140,6 +167,7 @@ unsafe fn create_window(title: &str) -> *mut c_void {
         }
     };
     win.make_current();
+    log_gl_info(&mut win);
     win.set_framebuffer_size_polling(true);
     win.set_cursor_pos_polling(true);
     win.set_mouse_button_polling(true);
@@ -650,9 +678,10 @@ pub fn pump_events() {
 /// Clear + readback variant of `smoke_frame` for headless verification:
 /// clears to the color, reads the center pixel while the back buffer is
 /// still valid (before swap), swaps, and returns the byte triple.
-/// Returns None if the GL entry points are unavailable.
-/// Only called from the Linux `--window-backend=glfw` test hatch;
-/// macOS keeps using `smoke_frame`, so its behavior is unchanged.
+/// Clears to the color, reads the center pixel while the back buffer is still
+/// valid (before swap), swaps, and returns the byte triple. Returns None if the
+/// GL entry points are unavailable. Used by the Linux `--window-backend=glfw`
+/// hatch and the macOS smoke path.
 pub fn smoke_frame_readback(r: f32, g: f32, b: f32) -> Option<(u8, u8, u8)> {
     unsafe {
         let _lock = GLFW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -702,14 +731,33 @@ pub fn smoke_frame_readback(r: f32, g: f32, b: f32) -> Option<(u8, u8, u8)> {
     }
 }
 
-/// CI smoke helper: clear the framebuffer to a solid color and swap, proving
-/// the GL context renders visible pixels on Apple hardware.
+/// CI smoke helper: clear the framebuffer to a solid color, read back the
+/// center pixel and swap. On virtualized Macs (GitHub Actions) this is the
+/// Apple Software Renderer, so the readback is the pixel proof.
 pub fn smoke_frame(r: f32, g: f32, b: f32) {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    match smoke_frame_readback(r, g, b) {
+        Some((rr, gg, bb)) if n % 60 == 0 => {
+            log::info!("SMOKE-GL: center pixel = ({rr},{gg},{bb})")
+        }
+        None if n == 0 => log::warn!("SMOKE-GL: readback unavailable"),
+        _ => {}
+    }
+}
+
+/// Clear the framebuffer, read the whole frame back and save it as a PNG
+/// (top row first). Returns true when the file was written. Called from the
+/// macOS smoke loop so CI can publish a real rendered screenshot artifact.
+pub fn smoke_screenshot(path: &str, r: f32, g: f32, b: f32) -> bool {
     unsafe {
-        let _lock = GLFW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(st) = state() else { return };
+        let _lock = match locked() { Some(l) => l, None => return false };
+        let Some(st) = state() else { return false };
         type GlClearColor = unsafe extern "C" fn(f32, f32, f32, f32);
         type GlClear = unsafe extern "C" fn(u32);
+        #[allow(clippy::too_many_arguments)]
+        type GlRead = unsafe extern "C" fn(i32, i32, i32, i32, u32, u32, *mut c_void);
+        type GlPixelStorei = unsafe extern "C" fn(u32, i32);
         let clear_color_fn = st
             .win
             .get_proc_address("glClearColor")
@@ -718,16 +766,81 @@ pub fn smoke_frame(r: f32, g: f32, b: f32) {
             .win
             .get_proc_address("glClear")
             .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
-        if clear_color_fn.is_null() || clear_fn.is_null() {
-            return;
+        let read_fn = st
+            .win
+            .get_proc_address("glReadPixels")
+            .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
+        let pack_fn = st
+            .win
+            .get_proc_address("glPixelStorei")
+            .map_or(std::ptr::null_mut(), |p| p as usize as *mut c_void);
+        if clear_color_fn.is_null() || clear_fn.is_null() || read_fn.is_null() {
+            log::warn!("SMOKE-GL: screenshot GL symbols missing");
+            return false;
         }
         st.win.make_current();
         let clear_color: GlClearColor = std::mem::transmute(clear_color_fn);
         let clear: GlClear = std::mem::transmute(clear_fn);
+        let read: GlRead = std::mem::transmute(read_fn);
         const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
+        const GL_RGBA: u32 = 0x1908;
+        const GL_UNSIGNED_BYTE: u32 = 0x1401;
+        const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+        if !pack_fn.is_null() {
+            let pack: GlPixelStorei = std::mem::transmute(pack_fn);
+            pack(GL_PACK_ALIGNMENT, 1);
+        }
+        let (w, h) = st.win.get_framebuffer_size();
+        if w <= 0 || h <= 0 {
+            return false;
+        }
         clear_color(r, g, b, 1.0);
         clear(GL_COLOR_BUFFER_BIT);
+        let w4 = w * 4;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        read(
+            0,
+            0,
+            w,
+            h,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pixels.as_mut_ptr() as *mut c_void,
+        );
         st.win.swap_buffers();
+
+        // GL row 0 is the bottom row; PNG wants the top row first.
+        let mut flipped = vec![0u8; pixels.len()];
+        for y in 0..h {
+            let src = ((h - 1 - y) * w4) as usize;
+            let dst = (y * w4) as usize;
+            flipped[dst..dst + w4 as usize]
+                .copy_from_slice(&pixels[src..src + w4 as usize]);
+        }
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = match enc.write_header() {
+                Ok(wr) => wr,
+                Err(e) => {
+                    log::warn!("SMOKE-GL: PNG header failed: {e}");
+                    return false;
+                }
+            };
+            if let Err(e) = writer.write_image_data(&flipped) {
+                log::warn!("SMOKE-GL: PNG encode failed: {e}");
+                return false;
+            }
+        }
+        match std::fs::write(path, &out) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("SMOKE-GL: writing {path} failed: {e}");
+                false
+            }
+        }
     }
 }
 

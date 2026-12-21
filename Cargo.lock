@@ -401,6 +401,7 @@ dependencies = [
  "minecraft-imported-symbols",
  "msa-daemon-client",
  "p256",
+ "png",
  "rand_core 0.6.4",
  "reqwest",
  "serde_json",

@@ -36,6 +36,9 @@ dear-imgui-sys = "0.17"
 # GLFW drives the macOS Cocoa backend and the Linux --window-backend=glfw
 # test hatch (same file, platform/macos/game_window.rs); links system libglfw.
 glfw = "0.62"
+# PNG encode for the macOS smoke screenshot artifact (already in the lock
+# file transitively via glfw -> image).
+png = "0.18"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 x11 = "2.21"

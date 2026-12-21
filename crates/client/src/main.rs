@@ -236,10 +236,24 @@ fn main() {
         const SMOKE_SECS: u64 = 6;
         log::info!("SMOKE: holding window open for {}s", SMOKE_SECS);
         let start = std::time::Instant::now();
+        // macOS: capture the rendered smoke frame once, after the window has
+        // had a moment to map, so CI can publish a real screenshot artifact.
+        #[cfg(target_os = "macos")]
+        let smoke_png = std::env::var("MCPELAUNCHER_SMOKE_SCREENSHOT")
+            .unwrap_or_else(|_| "smoke.png".to_string());
+        #[cfg(target_os = "macos")]
+        let mut shot_saved = false;
         while start.elapsed().as_secs() < SMOKE_SECS {
             unsafe { crate::game_window::fake_looper_window_poll_events(std::ptr::null_mut()) };
             #[cfg(target_os = "macos")]
-            crate::game_window::smoke_frame(1.0, 0.0, 0.0);
+            {
+                crate::game_window::smoke_frame(1.0, 0.0, 0.0);
+                if !shot_saved && start.elapsed().as_millis() >= 500 {
+                    shot_saved = true;
+                    let ok = crate::game_window::smoke_screenshot(&smoke_png, 1.0, 0.0, 0.0);
+                    log::info!("SMOKE: screenshot {} -> {}", smoke_png, ok);
+                }
+            }
             #[cfg(not(target_os = "macos"))]
             unsafe {
                 crate::game_window::smoke_frame(1.0, 0.0, 0.0);

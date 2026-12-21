@@ -1,0 +1,23 @@
+diff --git a/src/nsgl_context.m b/src/nsgl_context.m
+index daa8367..ba9af46 100644
+--- a/src/nsgl_context.m
++++ b/src/nsgl_context.m
+@@ -312,6 +312,18 @@ GLFWbool _glfwCreateContextNSGL(_GLFWwindow* window,
+     window->context.nsgl.pixelFormat =
+         [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs];
+     if (window->context.nsgl.pixelFormat == nil)
++    {
++        // NSOpenGLPFAAccelerated (first attribute) excludes the Apple
++        // Software Renderer, the only renderer present on virtualized /
++        // headless Macs (e.g. GitHub Actions runners). Retry without it;
++        // real hardware still picks the accelerated renderer first.
++        for (int i = 1; i < index; i++)
++            attribs[i - 1] = attribs[i];
++        attribs[index - 1] = 0;
++        window->context.nsgl.pixelFormat =
++            [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs];
++    }
++    if (window->context.nsgl.pixelFormat == nil)
+     {
+         _glfwInputError(GLFW_FORMAT_UNAVAILABLE,
+                         "NSGL: Failed to find a suitable pixel format");
