@@ -173,8 +173,7 @@ struct UiState {
     last_frame: Instant,
     show_about: bool,
     /// Session-only menubar visibility (manifest's static `showMenuBar`);
-    /// cleared by "Hide Menubar", not persisted. Alt-focus (with
-    /// "Use Alt to Focus Menubar" on) reopens it.
+    /// toggled by "Toggle Menubar (alt)" and reopened by Alt.
     menubar_visible_session: bool,
     #[cfg(debug_assertions)]
     prev_alt_dbg: bool,
@@ -485,18 +484,15 @@ pub fn draw_frame() {
         state.prev_alt_dbg = alt_down;
     }
     // Manifest: IsKeyPressed(ImGuiKey_ModAlt) is true only on the press frame.
-    let want_focus_next = crate::settings::mc_settings_get_alt_focus_menubar()
-        && alt_down
-        && !state.prev_want_focus;
+    let want_focus_next = alt_down && !state.prev_want_focus;
     state.prev_want_focus = want_focus_next;
     if want_focus_next {
         ui_want_keyboard_next = true;
-        // Reopen a menubar hidden via "Hide Menubar" and keep it up after
-        // Alt is released (focus alone drops once ImGui moves focus away).
+        // Reopen a menubar hidden via "Toggle Menubar (alt)" and keep it up
+        // after Alt is released (focus alone drops once ImGui moves focus away).
         state.menubar_visible_session = true;
     }
-    let show_menubar = crate::settings::mc_settings_get_enable_menubar()
-        && (state.menubar_visible_session || want_focus_next)
+    let show_menubar = (state.menubar_visible_session || want_focus_next)
         && (!locked || top_hover || state.menu_focused || want_focus_next);
     #[cfg(debug_assertions)]
     {
@@ -539,18 +535,12 @@ pub fn draw_frame() {
             }
             // ---- File ------------------------------------------------
             ui.menu("File", || {
-                if ui.menu_item("Hide Menubar") {
-                    // Hide for this session only (no confirm popup).
-                    state.menubar_visible_session = false;
-                }
-                let alt_focus = crate::settings::mc_settings_get_alt_focus_menubar();
                 if ui.menu_item_enabled_selected_no_shortcut(
-                    "Use Alt to Focus Menubar",
-                    alt_focus,
+                    "Toggle Menubar (alt)",
+                    state.menubar_visible_session,
                     true,
                 ) {
-                    crate::settings::mc_settings_set_alt_focus_menubar(!alt_focus);
-                    crate::settings::mc_settings_save();
+                    state.menubar_visible_session = !state.menubar_visible_session;
                 }
                 if ui.menu_item("Close") {
                     unsafe { libc::_exit(0) };
