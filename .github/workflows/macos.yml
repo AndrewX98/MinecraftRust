@@ -45,12 +45,17 @@ jobs:
           cmake --build $RUNNER_TEMP/glfw-build --parallel
           sudo make -C $RUNNER_TEMP/glfw-build install
 
+      - name: Check pkg-config
+        run: command -v pkg-config || brew install pkgconf
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
           targets: ${{ matrix.arch }}
 
       - name: Build (release)
+        env:
+          PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
         run: cargo build -p client --release --target ${{ matrix.arch }}
 
       # arm64 only: boot-integrity + rendered-pixel check — launcher must reach

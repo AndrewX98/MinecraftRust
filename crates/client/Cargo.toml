@@ -34,15 +34,20 @@ dear-imgui-sys = "0.17"
 # X11 is only used by the Linux eglut backend (macOS uses platform/macos/*);
 # cpal's macOS backend needs the Apple SDK, so it is also target-gated.
 # GLFW drives the macOS Cocoa backend and the Linux --window-backend=glfw
-# test hatch (same file, platform/macos/game_window.rs); links system libglfw.
-glfw = "0.62"
-# PNG encode for the macOS smoke screenshot artifact (already in the lock
-# file transitively via glfw -> image).
+# test hatch (same file, platform/macos/game_window.rs). Do NOT use the
+# crate's default `prebuilt-libs` feature on macOS: it downloads an unpatched
+# static GLFW 3.4 that cannot fall back to Apple Software Renderer on CI.
+# Instead link a locally built GLFW (CI applies tools/glfw-3.4-nsgl-software-fallback.patch).
+# PNG encode for the macOS smoke screenshot artifact.
 png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+glfw = { version = "0.62", default-features = false, features = ["all", "dynamic-link"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 x11 = "2.21"
 cpal = "0.15"
+glfw = { version = "0.62", default-features = false, features = ["all"] }
 
 [features]
 perf = ["linker/perf"]
