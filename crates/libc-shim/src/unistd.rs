@@ -26,6 +26,9 @@ pub unsafe extern "C" fn write(fd: i32, buf: *const std::ffi::c_void, count: usi
     r
 }
 pub unsafe extern "C" fn pread(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize { libc::pread(fd, buf, count, offset) }
+pub unsafe extern "C" fn __pread64_chk(fd: i32, buf: *mut std::ffi::c_void, count: usize, offset: i64, _buf_size: usize) -> isize {
+    libc::pread(fd, buf, count, offset)
+}
 pub unsafe extern "C" fn pwrite(fd: i32, buf: *const std::ffi::c_void, count: usize, offset: i64) -> isize { libc::pwrite(fd, buf, count, offset) }
 pub unsafe extern "C" fn lseek(fd: i32, offset: i64, whence: i32) -> i64 { libc::lseek(fd, offset, whence) }
 #[cfg(not(target_os = "macos"))]

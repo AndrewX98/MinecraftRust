@@ -201,6 +201,41 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
 
     let mut load_segments: Vec<(usize, usize, i32)> = Vec::new();
 
+    // Apple silicon: remap ALL writable segments to normal anonymous RW pages
+    // BEFORE copying any segment bytes. Remapping per-segment in the copy loop
+    // can MAP_FIXED over a host 16 KiB page that already holds bytes of an
+    // earlier read-only segment (e.g. libPlayFabMultiplayer has .dynsym in a
+    // R-only LOAD whose shifted range shares a 16 KiB host page with a later
+    // RW LOAD's page, zeroing the symbol table).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        for phdr in &phdrs {
+            if (phdr.p_flags & 0x2) == 0 {
+                continue;
+            }
+            let seg_start = base + phdr.p_vaddr as usize;
+            let seg_memsz = phdr.p_memsz as usize;
+            let seg_page_start = seg_start & !(page_size - 1);
+            let seg_page_end = (seg_start + seg_memsz + page_size - 1) & !(page_size - 1);
+            let mapped = unsafe {
+                libc::mmap(
+                    seg_page_start as *mut libc::c_void,
+                    seg_page_end - seg_page_start,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(LoadError::Parse(format!(
+                    "mmap RW segment failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+    }
+
     for phdr in &phdrs {
         let seg_start = base + phdr.p_vaddr as usize;
         let seg_memsz = phdr.p_memsz as usize;
@@ -212,28 +247,6 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
 
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let seg_page_start = seg_start & !(page_size - 1);
-            let seg_page_end = (seg_start + seg_memsz + page_size - 1) & !(page_size - 1);
-            if (phdr.p_flags & 0x2) != 0 {
-                // Writable data segment: normal anonymous RW (not MAP_JIT) so
-                // relocations/RELRO still work after write protection is restored.
-                let mapped = unsafe {
-                    libc::mmap(
-                        seg_page_start as *mut libc::c_void,
-                        seg_page_end - seg_page_start,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                        -1,
-                        0,
-                    )
-                };
-                if mapped == libc::MAP_FAILED {
-                    return Err(LoadError::Parse(format!(
-                        "mmap RW segment failed: {}",
-                        std::io::Error::last_os_error()
-                    )));
-                }
-            }
             let file_end = file_off + seg_filesz;
             if seg_filesz > 0 && file_end <= data.len() {
                 unsafe {

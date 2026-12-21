@@ -570,14 +570,8 @@ fn load_library_internal(
                     // Use host-page-aligned addresses/sizes to match kernel mprotect
                     // requirements (16 KiB pages on Apple silicon).
                     let page_mask = host_page_size() - 1;
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                     for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
-                        // Apple silicon: executable segments live in a MAP_JIT
-                        // region and stay RWX; keep them out of mprotect (only
-                        // the normal anonymous RW data segments are protected).
-                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                        if (seg_prot & libc::PROT_EXEC) != 0 {
-                            continue;
-                        }
                         let aligned_start = seg_addr & !page_mask;
                         let end = seg_addr + seg_size;
                         let aligned_end = (end + page_mask) & !page_mask;
@@ -590,6 +584,16 @@ fn load_library_internal(
                             );
                         }
                     }
+                    // Apple silicon: segment host-page ranges can overlap after
+                    // the 4 KiB load-bias shift (e.g. an R-only LOAD whose
+                    // shifted 16 KiB page also holds tail of a preceding RW
+                    // LOAD). Re-applying per-segment protections would make
+                    // live RW data read-only (SIGBUS on first write). Writable
+                    // segments are already separate RW anonymous mappings from
+                    // the loader; exec/read-only segments stay in the MAP_JIT
+                    // region, so leave protections as mapped.
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let _ = page_mask;
 
                     // Save RELRO range -- applied AFTER constructors run (below)
                     let relro = loaded.soinfo.pt_gnu_relro;

@@ -987,3 +987,28 @@ pub unsafe extern "C" fn wcsftime(s: *mut u32, maxsize: usize, fmt: *const u32, 
     extern "C" { fn wcsftime(s: *mut u32, maxsize: usize, fmt: *const u32, tm: *const libc::tm) -> usize; }
     wcsftime(s, maxsize, fmt, tm)
 }
+
+
+/// Android `memfd_create`: Linux is a native syscall; on macOS emulate an
+/// unlinked temp file so callers still get an anonymous r/w fd.
+pub unsafe extern "C" fn memfd_create(name: *const c_char, flags: libc::c_uint) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = name;
+        let _ = flags;
+        let mut tmpl = *b"/tmp/mc-memfd-XXXXXX\0";
+        let fd = libc::mkstemp(tmpl.as_mut_ptr() as *mut c_char);
+        if fd >= 0 {
+            libc::unlink(tmpl.as_ptr() as *const c_char);
+        }
+        fd
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let r = libc::syscall(libc::SYS_memfd_create, name, flags as libc::c_long) as i32;
+        if r < 0 {
+            *crate::errno::__errno() = *crate::errno::host_errno_location();
+        }
+        r
+    }
+}

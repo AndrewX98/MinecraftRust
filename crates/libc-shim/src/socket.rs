@@ -47,6 +47,16 @@ pub unsafe extern "C" fn setsockopt_ip(sockfd: i32, level: i32, optname: i32, op
 pub unsafe extern "C" fn socketpair(domain: i32, type_: i32, protocol: i32, sv: *mut i32) -> i32 { libc::socketpair(domain, type_, protocol, sv) }
 pub unsafe extern "C" fn sendmsg(sockfd: i32, msg: *const libc::msghdr, flags: i32) -> isize { libc::sendmsg(sockfd, msg, flags) }
 pub unsafe extern "C" fn recvmsg(sockfd: i32, msg: *mut libc::msghdr, flags: i32) -> isize { libc::recvmsg(sockfd, msg, flags) }
+/// `mmsghdr` layouts differ between bionic and macOS; not needed for boot,
+/// report ENOSYS instead of an unresolved relocation.
+pub unsafe extern "C" fn sendmmsg(_sockfd: i32, _msgvec: *mut std::ffi::c_void, _vlen: u32, _flags: i32) -> i32 {
+    *crate::errno::host_errno_location() = libc::ENOSYS;
+    -1
+}
+pub unsafe extern "C" fn recvmmsg(_sockfd: i32, _msgvec: *mut std::ffi::c_void, _vlen: u32, _flags: i32, _timeout: *mut std::ffi::c_void) -> i32 {
+    *crate::errno::host_errno_location() = libc::ENOSYS;
+    -1
+}
 pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const bionic_addrinfo, res: *mut *mut bionic_addrinfo) -> i32 {
     bionic_conv::getaddrinfo_impl(node, service, hints, res)
 }
