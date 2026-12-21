@@ -135,7 +135,17 @@ jobs:
           sleep 25
           if kill -0 $PID 2>/dev/null; then
             sample $PID 2 -file "$RUNNER_TEMP/game-sample.txt" >/dev/null 2>&1 || true
-            (lldb --batch -p $PID -o "thread backtrace all" -o "detach" -o "quit" > "$RUNNER_TEMP/game-lldb.txt" 2>&1 || true)
+            BASE=$(grep -o "libminecraftpe.so' at [0-9a-f]*" "$RUNNER_TEMP/game.log" | tail -1 | awk '{print $3}')
+            TABLE=$(printf '0x%x' $((0x$BASE + 0x1407f588)))
+            lldb --batch \
+              -o "process attach --pid $PID" \
+              -o "thread list" \
+              -o "thread select 6" \
+              -o "register read" \
+              -o "thread backtrace all" \
+              -o "memory read --size 8 --format x --count 8 --force $TABLE" \
+              -o "detach" \
+              -o "quit" > "$RUNNER_TEMP/game-lldb.txt" 2>&1 || true
           fi
           for i in $(seq 1 110); do
             kill -0 $PID 2>/dev/null || break
