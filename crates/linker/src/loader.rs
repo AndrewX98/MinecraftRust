@@ -133,6 +133,27 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
         if ps > 0 { ps as usize } else { 0x1000 }
     };
     let aligned_total = (total_size + page_size - 1) & !(page_size - 1);
+    // On Apple silicon, 4 KiB-aligned ELFs (older NDK builds, e.g. the
+    // variadic compat libc/liblog) can have a writable PT_LOAD sharing a 16 KiB
+    // host page with the preceding executable segment. We must remap writable
+    // segments as separate pages, so shift the load bias to put the writable
+    // segment on a fresh 16 KiB page (upstream linker_phdr.cpp does the same).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let writeable_after_exec = {
+        let mut prev_exec = false;
+        let mut w = None;
+        for ph in phdrs.iter().filter(|p| p.p_type == elf::program_header::PT_LOAD) {
+            if prev_exec && (ph.p_flags & 0x2) != 0 && w.is_none() {
+                w = Some(ph.p_vaddr as usize);
+            }
+            prev_exec = (ph.p_flags & 0x1) != 0;
+        }
+        w
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let reserve_len = aligned_total + page_size;
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let reserve_len = aligned_total;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let addr = {
         // RWX MAP_JIT reservation; writable segments are remapped as ordinary
@@ -141,7 +162,7 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
         unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                aligned_total,
+                reserve_len,
                 libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
                 -1,
@@ -153,7 +174,7 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
     let addr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            aligned_total,
+            reserve_len,
             libc::PROT_NONE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
@@ -164,6 +185,13 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
         return Err(LoadError::Parse("mmap failed".to_string()));
     }
     base = addr as usize;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(w) = writeable_after_exec {
+        let off = (base.wrapping_add(w)) & (page_size - 1);
+        if off != 0 {
+            base = base.wrapping_add(page_size - off);
+        }
+    }
 
     let mut load_segments: Vec<(usize, usize, i32)> = Vec::new();
 
