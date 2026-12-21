@@ -133,15 +133,44 @@ jobs:
           MCPELAUNCHER_CAPTURE_MAX: "4"
         run: |
           mkdir -p ~/.local/share/mcpelauncher ~/.cache/mcpelauncher
-          (
-            echo "target create ./target/aarch64-apple-darwin/release/client"
-            echo "process launch -o $RUNNER_TEMP/game.log -e $RUNNER_TEMP/game-stderr.log -- -dg $RUNNER_TEMP/mc-game"
-            echo "thread list"
-            echo "thread backtrace all"
-            echo "register read"
-            echo "process kill"
-            echo "quit"
-          ) | lldb > "$RUNNER_TEMP/game-lldb-run.txt" 2>&1 &
+          cat > "$RUNNER_TEMP/run_lldb.py" <<'PY'
+          import lldb, os
+          def __lldb_init_module(debugger, _):
+              debugger.SetAsync(False)
+              target = debugger.CreateTarget("./target/aarch64-apple-darwin/release/client")
+              if not target or not target.IsValid():
+                  print("LLDB_PY: CreateTarget failed")
+                  return
+              info = target.GetLaunchInfo()
+              info.SetArguments(["-dg", os.environ["MC_GAME_DIR"]], False)
+              info.SetEnvironmentEntries(["%s=%s" % (k, v) for k, v in os.environ.items()], False)
+              info.AddOpenFileAction(1, os.environ["LLDB_OUT"], False, True)
+              info.AddOpenFileAction(2, os.environ["LLDB_ERR"], False, True)
+              err = lldb.SBError()
+              proc = target.Launch(info, err)
+              print("LLDB_PY: launch err=%r state=%s pid=%d" % (err.GetCString(), proc.GetState(), proc.GetProcessID()))
+              if proc.IsValid() and proc.GetState() == lldb.eStateStopped:
+                  print("LLDB_PY: stopped")
+                  for i in range(proc.GetNumThreads()):
+                      t = proc.GetThreadAtIndex(i)
+                      print("LLDB_PY: THREAD", t.GetIndexID(), t.GetName(), "reason", t.GetStopReason(), "frames", t.GetNumFrames())
+                      for j in range(min(t.GetNumFrames(), 60)):
+                          f = t.GetFrameAtIndex(j)
+                          mod = f.GetModule()
+                          mname = mod.GetFileSpec().GetFilename() if mod and mod.IsValid() else "?"
+                          print("LLDB_PY:   #%d pc=0x%x %s %s" % (j, f.GetPC(), mname or "?", f.GetFunctionName() or "?"))
+                  st = proc.GetSelectedThread()
+                  if st and st.IsValid():
+                      f0 = st.GetFrameAtIndex(0)
+                      if f0 and f0.IsValid():
+                          for rn in ["x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","x18","x19","x20","x21","x22","x23","x24","x25","x26","x27","x28","fp","lr","sp","pc"]:
+                              r = f0.FindRegister(rn)
+                              if r and r.IsValid():
+                                  print("LLDB_PY: REG %s = 0x%x" % (rn, r.GetValueAsUnsigned()))
+              proc.Kill()
+          PY
+          MC_GAME_DIR="$RUNNER_TEMP/mc-game" LLDB_OUT="$RUNNER_TEMP/game.log" LLDB_ERR="$RUNNER_TEMP/game-stderr.log" \
+            lldb --batch -o "command script import $RUNNER_TEMP/run_lldb.py" > "$RUNNER_TEMP/game-lldb-run.txt" 2>&1 &
           LLDBPID=$!
           sleep 25
           CLIENTPID=$(pgrep -f "release/client -dg" | head -1 || true)
