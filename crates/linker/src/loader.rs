@@ -187,9 +187,15 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
     base = addr as usize;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some(w) = writeable_after_exec {
+        // Shift by a multiple of 4 KiB only: AArch64 `adrp` computes 4 KiB
+        // pages, so the load base must stay 4 KiB aligned. Masking with
+        // `page_size - 0x1000` (0x3000 on 16 KiB hosts) matches upstream
+        // linker_phdr.cpp's extra alignment and pushes the writable segment
+        // into a fresh 16 KiB host page without breaking adrp.
         let off = (base.wrapping_add(w)) & (page_size - 1);
         if off != 0 {
-            base = base.wrapping_add(page_size - off);
+            let delta = page_size - (off & (page_size - 0x1000));
+            base = base.wrapping_add(delta);
         }
     }
 
