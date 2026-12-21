@@ -7,41 +7,24 @@ on:
         description: 'Download Bedrock APK and run the real game (arm64, software GL)'
         type: boolean
         default: true
-      arm64_only:
-        description: 'Only run the macOS arm64 job (skip Linux + macOS x86_64)'
+      all_platforms:
+        description: 'Also run macOS x86_64 cross-build and Linux x86_64 jobs'
         type: boolean
-        default: true
+        default: false
 
 env:
   # keep CI output clean; local builds still show diagnostics
   RUSTFLAGS: "-Awarnings"
 
 jobs:
-  build:
-    if: ${{ !inputs.arm64_only || matrix.march == 'arm64' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Apple Silicon (M1) — primary target
-          - os: macos-15
-            arch: aarch64-apple-darwin
-            march: arm64
-            label: arm64 (Apple Silicon)
-          # Intel: cross-compiled on the M1 runner (macos-13 Intel runners
-          # were retired by GitHub; Xcode SDK ships both architectures)
-          - os: macos-15
-            arch: x86_64-apple-darwin
-            march: x86_64
-            label: x86_64 (Intel, cross-built)
-    runs-on: ${{ matrix.os }}
-    name: macOS ${{ matrix.label }}
+  macos-arm64:
+    name: macOS arm64 (Apple Silicon)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
-      # libglfw for the target arch; the Intel cross-build needs an
-      # x86_64 slice which brew (arm64-only) does not ship
-      - name: Build GLFW (${{ matrix.arch }})
+      # libglfw for arm64 with the NSGL software-renderer fallback patch
+      - name: Build GLFW (aarch64-apple-darwin)
         run: |
           git clone --depth 1 --branch 3.4 https://github.com/glfw/glfw.git $RUNNER_TEMP/glfw-src
           # Let NSGL fall back to the Apple Software Renderer when no
@@ -49,7 +32,7 @@ jobs:
           # Macs still get the hardware renderer first.
           patch -p1 -d $RUNNER_TEMP/glfw-src < tools/glfw-3.4-nsgl-software-fallback.patch
           cmake -S $RUNNER_TEMP/glfw-src -B $RUNNER_TEMP/glfw-build \
-            -DCMAKE_OSX_ARCHITECTURES=${{ matrix.march }} \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DBUILD_SHARED_LIBS=ON -DGLFW_BUILD_DOCS=OFF \
             -DGLFW_BUILD_TESTS=OFF -DGLFW_BUILD_EXAMPLES=OFF
           cmake --build $RUNNER_TEMP/glfw-build --parallel
@@ -61,21 +44,20 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: ${{ matrix.arch }}
+          targets: aarch64-apple-darwin
 
       - name: Build (release)
         env:
           PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
-        run: cargo build -p client --release --target ${{ matrix.arch }}
+        run: cargo build -p client --release --target aarch64-apple-darwin
 
-      # arm64 only: boot-integrity + rendered-pixel check — launcher must reach
-      # the window stage (linker init, stub libs, hooks), create a real NSGL
-      # context and render. Virtualized runners have no hardware GL renderer,
-      # but the patched GLFW falls back to the Apple Software Renderer, so the
-      # smoke frame is read back (center pixel) and saved as a PNG screenshot.
+      # Boot-integrity + rendered-pixel check — launcher must reach the window
+      # stage (linker init, stub libs, hooks), create a real NSGL context and
+      # render. Virtualized runners have no hardware GL renderer, but the
+      # patched GLFW falls back to the Apple Software Renderer, so the smoke
+      # frame is read back (center pixel) and saved as a PNG screenshot.
       # No game files needed.
       - name: Smoke run (boot + GL render check)
-        if: matrix.march == 'arm64'
         run: |
           DYLD_LIBRARY_PATH=/usr/local/lib RUST_LOG=info \
             MCPELAUNCHER_SMOKE_SCREENSHOT=$RUNNER_TEMP/smoke.png \
@@ -87,7 +69,6 @@ jobs:
           test -s $RUNNER_TEMP/smoke.png
 
       - name: Upload client log
-        if: matrix.march == 'arm64'
         uses: actions/upload-artifact@v4
         with:
           name: smoke-client-log-arm64
@@ -95,7 +76,6 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload smoke screenshot
-        if: matrix.march == 'arm64'
         uses: actions/upload-artifact@v4
         with:
           name: smoke-screenshot-arm64
@@ -105,15 +85,15 @@ jobs:
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: client-${{ matrix.arch }}
-          path: target/${{ matrix.arch }}/release/client
+          name: client-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release/client
           if-no-files-found: error
 
-      # ── optional full-game run (arm64 only, Apple Software Renderer) ──
+      # ── optional full-game run (Apple Software Renderer) ──
       # The APK is cached at ~1 GB in the repo Actions cache (keyed by
       # version/ABI); first run downloads+unzips, later runs restore from cache.
       - name: Cache game APK (26.71.1 arm64-v8a)
-        if: matrix.march == 'arm64' && inputs.run_game
+        if: inputs.run_game
         id: game-apk-cache
         uses: actions/cache@v4
         with:
@@ -121,7 +101,7 @@ jobs:
           key: mc-apk-26.71.1-arm64-v8a-v1
 
       - name: Download game APK
-        if: matrix.march == 'arm64' && inputs.run_game && steps.game-apk-cache.outputs.cache-hit != 'true'
+        if: inputs.run_game && steps.game-apk-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p ~/.cache/mcpelauncher-ci
           apk=~/.cache/mcpelauncher-ci/minecraft-1.26.71.1-arm64-v8a.apk
@@ -130,7 +110,7 @@ jobs:
           unzip -tq "$apk" | tail -1
 
       - name: Extract game files
-        if: matrix.march == 'arm64' && inputs.run_game
+        if: inputs.run_game
         run: |
           rm -rf "$RUNNER_TEMP/mc-game"
           unzip -q ~/.cache/mcpelauncher-ci/minecraft-1.26.71.1-arm64-v8a.apk -d "$RUNNER_TEMP/mc-game"
@@ -138,7 +118,7 @@ jobs:
           du -sh "$RUNNER_TEMP/mc-game"
 
       - name: Full game run (arm64, software GL)
-        if: matrix.march == 'arm64' && inputs.run_game
+        if: inputs.run_game
         continue-on-error: true
         env:
           DYLD_LIBRARY_PATH: /usr/local/lib
@@ -164,7 +144,7 @@ jobs:
           ls -la "$RUNNER_TEMP"/game*.png
 
       - name: Upload game log
-        if: always() && matrix.march == 'arm64' && inputs.run_game
+        if: always() && inputs.run_game
         uses: actions/upload-artifact@v4
         with:
           name: game-log-arm64
@@ -172,15 +152,54 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload game screenshots
-        if: always() && matrix.march == 'arm64' && inputs.run_game
+        if: always() && inputs.run_game
         uses: actions/upload-artifact@v4
         with:
           name: game-screenshots-arm64
           path: ${{ runner.temp }}/game*.png
           if-no-files-found: warn
 
+  macos-x86_64:
+    if: ${{ inputs.all_platforms }}
+    name: macOS x86_64 (Intel, cross-built)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      # Intel cross-build needs an x86_64 slice which brew (arm64-only) does not ship
+      - name: Build GLFW (x86_64-apple-darwin)
+        run: |
+          git clone --depth 1 --branch 3.4 https://github.com/glfw/glfw.git $RUNNER_TEMP/glfw-src
+          patch -p1 -d $RUNNER_TEMP/glfw-src < tools/glfw-3.4-nsgl-software-fallback.patch
+          cmake -S $RUNNER_TEMP/glfw-src -B $RUNNER_TEMP/glfw-build \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DBUILD_SHARED_LIBS=ON -DGLFW_BUILD_DOCS=OFF \
+            -DGLFW_BUILD_TESTS=OFF -DGLFW_BUILD_EXAMPLES=OFF
+          cmake --build $RUNNER_TEMP/glfw-build --parallel
+          sudo make -C $RUNNER_TEMP/glfw-build install
+
+      - name: Check pkg-config
+        run: command -v pkg-config || brew install pkgconf
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Build (release)
+        env:
+          PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
+        run: cargo build -p client --release --target x86_64-apple-darwin
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release/client
+          if-no-files-found: error
+
   linux-x86_64:
-    if: ${{ !inputs.arm64_only }}
+    if: ${{ inputs.all_platforms }}
     name: Linux x86_64
     runs-on: ubuntu-24.04
     steps:
