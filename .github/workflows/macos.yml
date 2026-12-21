@@ -129,7 +129,11 @@ jobs:
           MCPELAUNCHER_CAPTURE_MAX: "4"
         run: |
           mkdir -p ~/.local/share/mcpelauncher ~/.cache/mcpelauncher
-          ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
+          lldb --batch \
+            -o "run" \
+            -o "thread backtrace all" \
+            -o "quit" \
+            -- ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
             > "$RUNNER_TEMP/game.log" 2>&1 &
           PID=$!
           for i in $(seq 1 110); do
@@ -140,8 +144,9 @@ jobs:
           sleep 1
           kill -9 $PID 2>/dev/null || true
           wait $PID 2>/dev/null || true
-          tail -120 "$RUNNER_TEMP/game.log"
+          tail -200 "$RUNNER_TEMP/game.log"
           ls -la "$RUNNER_TEMP"/game*.png
+          ls -la ~/Library/Logs/DiagnosticReports 2>/dev/null | tail -5 || true
 
       - name: Upload game log
         if: always() && inputs.run_game
