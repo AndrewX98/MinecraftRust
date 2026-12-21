@@ -66,6 +66,7 @@ pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: i32) -
                     let r = libc::mprotect(start as *mut c_void, end - start, prot);
                     if r != 0 {
                         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+                        log::warn!("shim mprotect failed: addr={:#x} len={:#x} prot={:#x} aligned_start={:#x} aligned_len={:#x} errno={}", a, length, prot, start, end - start, e);
                         crate::errno::__set_errno(crate::errno::to_bionic_errno(e));
                     }
                     return r;
@@ -76,6 +77,7 @@ pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: i32) -
     let r = libc::mprotect(addr, length, prot);
     if r != 0 {
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        log::warn!("shim mprotect failed: addr={:#x} len={:#x} prot={:#x} errno={}", addr as usize, length, prot, e);
         crate::errno::__set_errno(crate::errno::to_bionic_errno(e));
     }
     r
