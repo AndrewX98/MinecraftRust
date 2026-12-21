@@ -8,6 +8,26 @@ struct VaList {
     reg_save_area: *mut u8,
 }
 
+/// Apple arm64 (Darwin) passes **all** variadic arguments on the stack as
+/// consecutive 8-byte slots, and `va_list` is just a pointer to the first
+/// slot (`sizeof(va_list) == 8`; verified with clang -target arm64-apple-macos).
+/// The SysV `VaList` struct interpretation reads garbage here; e.g. a jstring
+/// argument to `CallVoidMethodV` came out as a corrupted pointer.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub unsafe fn read_va_list_args(args: *mut jvalue) -> (i64, i64, i64, i64) {
+    if args.is_null() {
+        return (0, 0, 0, 0);
+    }
+    let p = args as *const i64;
+    (
+        std::ptr::read_unaligned(p),
+        std::ptr::read_unaligned(p.add(1)),
+        std::ptr::read_unaligned(p.add(2)),
+        std::ptr::read_unaligned(p.add(3)),
+    )
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub unsafe fn read_va_list_args(args: *mut jvalue) -> (i64, i64, i64, i64) {
     if args.is_null() {
         return (0, 0, 0, 0);
