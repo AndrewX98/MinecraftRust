@@ -632,6 +632,7 @@ pub static REAL_GL_READ_PIXELS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::nul
 pub static REAL_GL_GET_ERROR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 pub static REAL_GL_CLEAR_COLOR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 pub static REAL_GL_CLEAR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+pub static REAL_GL_ENABLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 pub static REAL_GL_DRAW_ARRAYS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 pub static REAL_GL_DRAW_ELEMENTS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 pub static REAL_GL_BIND_FRAMEBUFFER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -1214,6 +1215,33 @@ pub unsafe extern "C" fn fake_egl_gl_draw_arrays_instanced_stub(
 ) {
 }
 
+/// Apple OpenGL caps at 4.1, which lacks glBindImageTexture (GL 4.2 /
+/// GLES 3.1). The game's texture-format probe calls the pointer
+/// unconditionally and treats `glGetError() == 0` as "image load/store
+/// supported", so emulate the expected failure by raising GL_INVALID_ENUM
+/// (without touching GL state).
+#[no_mangle]
+pub unsafe extern "C" fn fake_egl_gl_bind_image_texture_stub(
+    _unit: u32,
+    _texture: u32,
+    _level: i32,
+    _layered: u8,
+    _layer: i32,
+    _access: u32,
+    _format: u32,
+) {
+    use std::sync::atomic::AtomicBool;
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        log::warn!("[FakeEGL] glBindImageTexture unsupported on this GL -> reporting GL error");
+    }
+    let p = REAL_GL_ENABLE.load(Ordering::SeqCst);
+    if !p.is_null() {
+        let enable: extern "C" fn(u32) = std::mem::transmute(p);
+        enable(0xffff_ffff); // invalid cap => GL_INVALID_ENUM
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn fake_egl_gl_draw_elements_instanced_stub(
     _mode: u32, _count: i32, _typ: u32, _indices: *const c_void, _primcount: i32,
@@ -1308,6 +1336,31 @@ pub unsafe extern "C" fn fake_egl_setup_gl_overrides() {
         "glInvalidateFramebuffer".into(),
         SendPtr(fake_egl_gl_invalidate_framebuffer_stub as *mut c_void),
     );
+
+    // macOS OpenGL 4.1 lacks the GLES 3.1 / GL 4.2+ entry points below.
+    // - glBindImageTexture is called unconditionally by the texture-format
+    //   probe; return a stub that raises a GL error so the probe records the
+    //   feature as unsupported instead of jumping to NULL.
+    // - ANGLE's blit/MSAA renderbuffer entry points are called directly by
+    //   the renderer; desktop GL has identical core entry points.
+    REAL_GL_ENABLE.store(resolve(c"glEnable"), Ordering::SeqCst);
+    if resolve(c"glBindImageTexture").is_null() {
+        overrides.insert(
+            "glBindImageTexture".into(),
+            SendPtr(fake_egl_gl_bind_image_texture_stub as *mut c_void),
+        );
+    }
+    let blit_core = resolve(c"glBlitFramebuffer");
+    if !blit_core.is_null() {
+        overrides.insert("glBlitFramebufferANGLE".into(), SendPtr(blit_core));
+    }
+    let rb_ms_core = resolve(c"glRenderbufferStorageMultisample");
+    if !rb_ms_core.is_null() {
+        overrides.insert(
+            "glRenderbufferStorageMultisampleANGLE".into(),
+            SendPtr(rb_ms_core),
+        );
+    }
 
     // Count-only wrappers: call through to real GL (never drop draws). Used to
     // diagnose whether the game issues clears/draws to the default framebuffer.
