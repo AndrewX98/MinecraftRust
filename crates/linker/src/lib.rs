@@ -571,6 +571,13 @@ fn load_library_internal(
                     // requirements (16 KiB pages on Apple silicon).
                     let page_mask = host_page_size() - 1;
                     for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
+                        // Apple silicon: executable segments live in a MAP_JIT
+                        // region and stay RWX; keep them out of mprotect (only
+                        // the normal anonymous RW data segments are protected).
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                        if (seg_prot & libc::PROT_EXEC) != 0 {
+                            continue;
+                        }
                         let aligned_start = seg_addr & !page_mask;
                         let end = seg_addr + seg_size;
                         let aligned_end = (end + page_mask) & !page_mask;
@@ -1844,7 +1851,10 @@ fn load_library_internal_no_ctors(
         // Re-acquire lock for relocation + registration
         let mut state = STATE.write().unwrap();
 
-        // Make all segments writable for relocation
+        // Make all segments writable for relocation. On Apple silicon the
+        // loader already mapped writable segments RW (and code segments in a
+        // MAP_JIT region that must not be mprotected away from exec/RWX).
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         unsafe {
             libc::mprotect(
                 loaded.soinfo.base as *mut libc::c_void,
@@ -1942,6 +1952,10 @@ fn load_library_internal_no_ctors(
         // mprotect(2) requires addr to be page-aligned, so align each segment.
         let page_size = host_page_size();
         for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if (seg_prot & libc::PROT_EXEC) != 0 {
+                continue;
+            }
             let aligned_start = seg_addr & !(page_size - 1);
             let offset = seg_addr - aligned_start;
             let aligned_size = ((seg_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);

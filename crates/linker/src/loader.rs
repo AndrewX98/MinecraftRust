@@ -40,6 +40,34 @@ pub fn load_elf_with_fd(fd: i32, data: &[u8], name: &str) -> Result<LoadedElf, L
     load_elf_inner(data, Some(fd), name)
 }
 
+/// Apple silicon (arm64 macOS) JIT region support.
+///
+/// The kernel forbids simultaneous W+X mappings and, unlike Linux, executable
+/// pages must be mapped with `MAP_JIT`; write access is then gated per-thread
+/// by `pthread_jit_write_protect_np`. Upstream mcpelauncher does the same in
+/// `linker_phdr.cpp` (ReserveAligned + manual segment copy).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+extern "C" {
+    fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
+}
+
+/// Apple arm64 does not allow EL0 access to `tpidr_el0`; Bionic code reads its
+/// TLS pointer with `mrs %0, tpidr_el0` (0xd53bd040..0x5f), which faults on
+/// macOS. Rewrite those instructions to `tpidrro_el0` (0xd53bd060..0x7f) just
+/// like upstream `linker_phdr.cpp:759`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn patch_apple_tpidr_and_flush(seg_start: usize, seg_memsz: usize) {
+    let words = seg_memsz / 4;
+    let p = seg_start as *mut u32;
+    for i in 0..words {
+        let w = std::ptr::read_unaligned(p.add(i));
+        if (w & 0xffff_ffe0) == 0xd53b_d040 {
+            std::ptr::write_unaligned(p.add(i), 0xd53b_d060 | (w & 0x1f));
+        }
+    }
+    sys_icache_invalidate(seg_start as *mut std::ffi::c_void, seg_memsz);
+}
+
 fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf, LoadError> {
     #[cfg(feature = "perf")]
     let t0 = std::time::Instant::now();
@@ -105,6 +133,23 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
         if ps > 0 { ps as usize } else { 0x1000 }
     };
     let aligned_total = (total_size + page_size - 1) & !(page_size - 1);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let addr = {
+        // RWX MAP_JIT reservation; writable segments are remapped as ordinary
+        // anonymous RW pages below, executable segments stay in the JIT region.
+        unsafe { libc::pthread_jit_write_protect_np(0); }
+        unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                aligned_total,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        }
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let addr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -131,6 +176,48 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
         load_segments.push((seg_start, seg_memsz, final_prot));
         let map_prot = final_prot | libc::PROT_WRITE;
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let seg_page_start = seg_start & !(page_size - 1);
+            let seg_page_end = (seg_start + seg_memsz + page_size - 1) & !(page_size - 1);
+            if (phdr.p_flags & 0x2) != 0 {
+                // Writable data segment: normal anonymous RW (not MAP_JIT) so
+                // relocations/RELRO still work after write protection is restored.
+                let mapped = unsafe {
+                    libc::mmap(
+                        seg_page_start as *mut libc::c_void,
+                        seg_page_end - seg_page_start,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                        -1,
+                        0,
+                    )
+                };
+                if mapped == libc::MAP_FAILED {
+                    return Err(LoadError::Parse(format!(
+                        "mmap RW segment failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+            }
+            let file_end = file_off + seg_filesz;
+            if seg_filesz > 0 && file_end <= data.len() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(file_off),
+                        seg_start as *mut u8,
+                        seg_filesz,
+                    );
+                }
+            }
+            if (final_prot & libc::PROT_EXEC) != 0 {
+                unsafe { patch_apple_tpidr_and_flush(seg_start, seg_memsz); }
+            }
+            continue;
+        }
+
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
         let use_file_mmap = fd.is_some() && seg_filesz > 0;
         if use_file_mmap {
             let fd_val = fd.unwrap();
@@ -205,6 +292,12 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
                 );
             }
         }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe {
+        libc::pthread_jit_write_protect_np(1);
     }
 
     let dynamic_addr = dyn_phdr.as_ref().map(|ph| (base + ph.p_vaddr as usize) as usize);
