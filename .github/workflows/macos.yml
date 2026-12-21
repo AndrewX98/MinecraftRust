@@ -150,19 +150,27 @@ jobs:
               proc = target.Launch(info, err)
               print("LLDB_PY: launch err=%r state=%s pid=%d" % (err.GetCString(), proc.GetState(), proc.GetProcessID()))
               if proc.IsValid() and proc.GetState() == lldb.eStateStopped:
-                  print("LLDB_PY: stopped")
+                  print("LLDB_PY: stopped status=%r selected=%s" % (proc.GetStatus(), proc.GetSelectedThread().GetIndexID()))
                   for i in range(proc.GetNumThreads()):
                       t = proc.GetThreadAtIndex(i)
-                      print("LLDB_PY: THREAD", t.GetIndexID(), t.GetName(), "reason", t.GetStopReason(), "frames", t.GetNumFrames())
+                      try:
+                          desc = t.GetStopDescription(256) or ""
+                      except Exception as e:
+                          desc = "desc_err:%r" % (e,)
+                      print("LLDB_PY: THREAD", t.GetIndexID(), t.GetName(), "reason", t.GetStopReason(), "desc", repr(desc), "frames", t.GetNumFrames())
                       for j in range(min(t.GetNumFrames(), 60)):
                           f = t.GetFrameAtIndex(j)
                           mod = f.GetModule()
                           mname = mod.GetFileSpec().GetFilename() if mod and mod.IsValid() else "?"
                           print("LLDB_PY:   #%d pc=0x%x %s %s" % (j, f.GetPC(), mname or "?", f.GetFunctionName() or "?"))
+                  reg_threads = [proc.GetThreadAtIndex(0)]
                   st = proc.GetSelectedThread()
-                  if st and st.IsValid():
-                      f0 = st.GetFrameAtIndex(0)
+                  if st and st.IsValid() and st.GetIndexID() != reg_threads[0].GetIndexID():
+                      reg_threads.append(st)
+                  for rt in reg_threads:
+                      f0 = rt.GetFrameAtIndex(0)
                       if f0 and f0.IsValid():
+                          print("LLDB_PY: REGS FOR THREAD", rt.GetIndexID(), "pc=0x%x" % f0.GetPC())
                           for rn in ["x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15","x16","x17","x18","x19","x20","x21","x22","x23","x24","x25","x26","x27","x28","fp","lr","sp","pc"]:
                               r = f0.FindRegister(rn)
                               if r and r.IsValid():
