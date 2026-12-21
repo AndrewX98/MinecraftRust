@@ -39,8 +39,25 @@ fn to_host_mmap_flags(flags: i32) -> i32 {
     flags
 }
 
+/// macOS arm64 rejects mprotect/mmap with PROT_WRITE|PROT_EXEC (EACCES, errno
+/// 13) unless the mapping was created with MAP_JIT. JIT engines such as V8
+/// (embedded in libminecraftpe, built for Android) use mprotect(RWX) as a
+/// transient "code is writable" scope and restore RX afterwards. Strip PROT_EXEC
+/// for such requests so the page is writable-but-not-executable while the
+/// scope is active (same W^X property Darwin wants).
+#[cfg(target_os = "macos")]
+fn sanitize_host_prot(prot: i32) -> i32 {
+    if (prot & libc::PROT_WRITE) != 0 && (prot & libc::PROT_EXEC) != 0 {
+        prot & !libc::PROT_EXEC
+    } else {
+        prot
+    }
+}
+
 pub unsafe extern "C" fn mmap(addr: *mut c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void {
     let host_flags = to_host_mmap_flags(flags);
+    #[cfg(target_os = "macos")]
+    let prot = sanitize_host_prot(prot);
     let r = libc::mmap(addr, length, prot, host_flags, fd, offset);
     if r == libc::MAP_FAILED {
         let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
@@ -52,6 +69,8 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, length: usize, prot: i32, flags
 }
 pub unsafe extern "C" fn munmap(addr: *mut c_void, length: usize) -> i32 { libc::munmap(addr, length) }
 pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32 {
+    #[cfg(target_os = "macos")]
+    let prot = sanitize_host_prot(prot);
     #[cfg(target_os = "macos")]
     {
         // Darwin requires host-page (16 KiB on Apple silicon) alignment while
