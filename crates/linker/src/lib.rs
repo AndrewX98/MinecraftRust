@@ -633,7 +633,12 @@ fn load_library_internal(
                         log::warn!("linker: skipping init for {} due to unresolved symbols", name);
                     }
 
-                    // Apply RELRO after constructors have finished (they may write GOT entries)
+                    // Apply RELRO after constructors have finished (they may write GOT entries).
+                    // Apple silicon uses 16 KiB host pages + a 4 KiB load-bias shift, so
+                    // RELRO's last host page can also contain the next writable LOAD
+                    // segment (e.g. libmaesdk's g_logLevel). Making that page read-only
+                    // causes SIGSEGV on first write; keep RELRO writable on macOS arm64.
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
                     if let Some((relro_addr, relro_size)) = relro {
                         let aligned_start = relro_addr & !page_mask;
                         let end = relro_addr + relro_size;
@@ -647,6 +652,8 @@ fn load_library_internal(
                             );
                         }
                     }
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let _ = relro;
 
                     let soname = loaded.soinfo.soname.clone();
                     let lib_base = loaded.soinfo.base;
@@ -1530,7 +1537,9 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
         let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
         eprintln!("LINKDBG table after init: {:#x}", slot);
     }
-    // Re-apply RELRO read-only
+    // Re-apply RELRO read-only (skipped on macOS arm64: host 16 KiB pages
+    // can mix RELRO tail with the next writable segment; see loader note).
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     if let Some((relro_addr, relro_size)) = relro_info {
         let page_size = host_page_size();
         let aligned_start = relro_addr & !(page_size - 1);
@@ -1546,6 +1555,8 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
             eprintln!("LINKDBG table after relro: {:#x}", slot);
         }
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let _ = relro_info;
     true
 }
 
@@ -1997,29 +2008,30 @@ fn load_library_internal_no_ctors(
             eprintln!("LINKDBG table after reloc: [{:#x}, {:#x}] expect [{:#x}, {:#x}]",
                 slots[0], slots[1], b + 0x137d82bc, b + 0x137d82c4);
         }
-        // Restore per-segment protections (text -> r-x, data -> rw-, etc.)
-        // mprotect(2) requires addr to be page-aligned, so align each segment.
+        // Restore per-segment protections (text -> r-x, data -> rw-, etc.).
+        // On macOS arm64 the 16 KiB host page granularity + 4 KiB load-bias shift
+        // means read-only / RELRO and writable LOAD segments can share one host page;
+        // applying per-segment mprotect or RELRO would make live RW data read-only.
+        // The loader already mapped writable segments as RW anonymous pages and
+        // left exec/RO segments in the MAP_JIT reservation, so skip on macOS arm64.
         let page_size = host_page_size();
-        for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if (seg_prot & libc::PROT_EXEC) != 0 {
-                continue;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
+                let aligned_start = seg_addr & !(page_size - 1);
+                let offset = seg_addr - aligned_start;
+                let aligned_size = ((seg_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);
+                unsafe {
+                    libc::mprotect(aligned_start as *mut libc::c_void, aligned_size, seg_prot);
+                }
             }
-            let aligned_start = seg_addr & !(page_size - 1);
-            let offset = seg_addr - aligned_start;
-            let aligned_size = ((seg_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);
-            unsafe {
-                libc::mprotect(aligned_start as *mut libc::c_void, aligned_size, seg_prot);
-            }
-        }
-
-        // Apply RELRO on top of segment protections (limits RELRO range to read-only)
-        if let Some((relro_addr, relro_size)) = loaded.soinfo.pt_gnu_relro {
-            let relro_aligned_start = relro_addr & !(page_size - 1);
-            let relro_offset = relro_addr - relro_aligned_start;
-            let relro_aligned_size = ((relro_size + relro_offset + page_size - 1) & !(page_size - 1)).max(page_size);
-            unsafe {
-                libc::mprotect(relro_aligned_start as *mut libc::c_void, relro_aligned_size, libc::PROT_READ);
+            if let Some((relro_addr, relro_size)) = loaded.soinfo.pt_gnu_relro {
+                let relro_aligned_start = relro_addr & !(page_size - 1);
+                let relro_offset = relro_addr - relro_aligned_start;
+                let relro_aligned_size = ((relro_size + relro_offset + page_size - 1) & !(page_size - 1)).max(page_size);
+                unsafe {
+                    libc::mprotect(relro_aligned_start as *mut libc::c_void, relro_aligned_size, libc::PROT_READ);
+                }
             }
         }
 
