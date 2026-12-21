@@ -136,16 +136,25 @@ jobs:
           if kill -0 $PID 2>/dev/null; then
             sample $PID 2 -file "$RUNNER_TEMP/game-sample.txt" >/dev/null 2>&1 || true
             BASE=$(grep -o "libminecraftpe.so' at [0-9a-f]*" "$RUNNER_TEMP/game.log" | tail -1 | awk '{print $3}')
-            TABLE=$(printf '0x%x' $((0x$BASE + 0x1407f588)))
-            lldb --batch \
-              -o "process attach --pid $PID" \
-              -o "thread list" \
-              -o "thread select 6" \
-              -o "register read" \
-              -o "thread backtrace all" \
-              -o "memory read --size 8 --format x --count 8 --force $TABLE" \
-              -o "detach" \
-              -o "quit" > "$RUNNER_TEMP/game-lldb.txt" 2>&1 || true
+            TAB=$(printf '0x%x' $((0x$BASE + 0x1407f580)))
+            GLOB=$(printf '0x%x' $((0x$BASE + 0x1445c880)))
+            (
+              sleep 8
+              echo "thread list"
+              echo "script tgt=lldb.debugger.GetSelectedTarget(); print('STOPS', [(t.GetIndexID(), t.GetStopReason()) for t in tgt.threads]); ts=[t for t in tgt.threads if t.GetStopReason()==lldb.eStopReasonException]; ts and lldb.debugger.HandleCommand('thread select %d' % ts[0].GetIndexID())"
+              echo "register read"
+              echo "memory read -s 8 -f x -c 9 --force $TAB"
+              echo "memory read -s 8 -f x -c 4 --force $GLOB"
+              echo "thread backtrace all"
+              echo "detach"
+              echo "quit"
+            ) | lldb -p $PID > "$RUNNER_TEMP/game-lldb.txt" 2>&1 &
+            LL=$!
+            for i in $(seq 1 45); do
+              kill -0 $LL 2>/dev/null || break
+              sleep 1
+            done
+            kill -9 $LL 2>/dev/null || true
           fi
           for i in $(seq 1 110); do
             kill -0 $PID 2>/dev/null || break
@@ -158,7 +167,7 @@ jobs:
           tail -160 "$RUNNER_TEMP/game.log"
           if [ -f "$RUNNER_TEMP/game-lldb.txt" ]; then
             echo "=== LLDB ATTACH ==="
-            tail -160 "$RUNNER_TEMP/game-lldb.txt"
+            head -400 "$RUNNER_TEMP/game-lldb.txt"
           fi
           if [ -f "$RUNNER_TEMP/game-sample.txt" ]; then
             echo "=== SAMPLE ==="

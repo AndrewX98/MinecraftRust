@@ -1468,7 +1468,7 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
         return false;
     };
     let name = normalize_soname(name_str);
-    let (has_init, has_init_array, relro_info) = {
+    let (has_init, has_init_array, relro_info, lib_base) = {
         let state = match STATE.read() {
             Ok(s) => s,
             Err(_) => return false,
@@ -1483,8 +1483,12 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
         let has_init = lib.soinfo.init.is_some();
         let has_init_array = lib.soinfo.init_array.is_some();
         let relro_info = lib.soinfo.pt_gnu_relro;
-        (has_init, has_init_array, relro_info)
+        (has_init, has_init_array, relro_info, lib.soinfo.base)
     };
+    if name.contains("minecraftpe") {
+        let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
+        eprintln!("LINKDBG table before init: {:#x}", slot);
+    }
     if !has_init && !has_init_array {
         log::info!("linker: no init functions for '{}'", name);
         return true;
@@ -1522,16 +1526,25 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
     };
     log::info!("linker: init functions done for '{}' (init={:#x?}, init_array_size={:?})",
                name, init_addr, init_array_len);
+    if name.contains("minecraftpe") {
+        let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
+        eprintln!("LINKDBG table after init: {:#x}", slot);
+    }
     // Re-apply RELRO read-only
     if let Some((relro_addr, relro_size)) = relro_info {
         let page_size = host_page_size();
         let aligned_start = relro_addr & !(page_size - 1);
         let offset = relro_addr - aligned_start;
         let aligned_size = ((relro_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);
-        unsafe {
-            libc::mprotect(aligned_start as *mut libc::c_void, aligned_size, libc::PROT_READ);
+        let rc = unsafe {
+            libc::mprotect(aligned_start as *mut libc::c_void, aligned_size, libc::PROT_READ)
+        };
+        let err = std::io::Error::last_os_error();
+        log::info!("linker: re-applied RELRO read-only for '{}' (rc={} err={:?})", name, rc, err);
+        if name.contains("minecraftpe") {
+            let slot = unsafe { *((lib_base + 0x1407f588) as *const u64) };
+            eprintln!("LINKDBG table after relro: {:#x}", slot);
         }
-        log::info!("linker: re-applied RELRO read-only for '{}'", name);
     }
     true
 }
@@ -1979,6 +1992,10 @@ fn load_library_internal_no_ctors(
             for n in ["strerror", "pthread_mutex_lock"] {
                 eprintln!("LINKDBG resolve({}) = {:x?}", n, resolve(n));
             }
+            let b = loaded.soinfo.base;
+            let slots = unsafe { std::slice::from_raw_parts((b + 0x1407f580) as *const u64, 2) };
+            eprintln!("LINKDBG table after reloc: [{:#x}, {:#x}] expect [{:#x}, {:#x}]",
+                slots[0], slots[1], b + 0x137d82bc, b + 0x137d82c4);
         }
         // Restore per-segment protections (text -> r-x, data -> rw-, etc.)
         // mprotect(2) requires addr to be page-aligned, so align each segment.
