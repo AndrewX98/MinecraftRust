@@ -321,7 +321,7 @@ pub unsafe extern "C" fn pthread_detach(thread: libc::pthread_t) -> i32 {
 }
 
 pub unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, sig: i32) -> i32 {
-    libc::pthread_kill(thread, sig)
+    crate::errno::to_bionic_errno(libc::pthread_kill(thread, crate::signal_::to_host_signal_opt(sig)))
 }
 
 pub unsafe extern "C" fn pthread_self() -> libc::pthread_t {

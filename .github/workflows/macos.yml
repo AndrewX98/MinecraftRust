@@ -141,7 +141,7 @@ jobs:
             (
               sleep 8
               echo "thread list"
-              echo "script tgt=lldb.debugger.GetSelectedTarget(); print('STOPS', [(t.GetIndexID(), t.GetStopReason()) for t in tgt.threads]); ts=[t for t in tgt.threads if t.GetStopReason()==lldb.eStopReasonException]; ts and lldb.debugger.HandleCommand('thread select %d' % ts[0].GetIndexID())"
+              echo "script proc=lldb.debugger.GetSelectedTarget().GetProcess(); ts=[proc.GetThreadAtIndex(i) for i in range(proc.GetNumThreads())]; print('STOPS', [(t.GetIndexID(), t.GetStopReason()) for t in ts]); cs=[t for t in ts if t.GetStopReason()==lldb.eStopReasonException]; cs and lldb.debugger.HandleCommand('thread select %d' % cs[0].GetIndexID())"
               echo "register read"
               echo "memory read -s 8 -f x -c 9 --force $TAB"
               echo "memory read -s 8 -f x -c 4 --force $GLOB"

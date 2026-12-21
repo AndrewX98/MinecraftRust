@@ -2,8 +2,53 @@
 
 use std::ffi::c_void;
 
+/// Translate Linux/Bionic `mmap(2)` flags into the host's flag bits.
+///
+/// Linux MAP_ANONYMOUS is 0x20, while Darwin's MAP_ANON is 0x1000 (and 0x20
+/// is MAP_RENAME on Darwin), so passing Android flags straight through makes
+/// anonymous reservations fail with EINVAL. Several Linux-only flags overlap
+/// with Darwin's unrelated ones and must be dropped too.
+#[cfg(target_os = "macos")]
+fn to_host_mmap_flags(flags: i32) -> i32 {
+    const B_MAP_TYPE: i32 = 0x0f;
+    const B_MAP_SHARED: i32 = 0x01;
+    const B_MAP_PRIVATE: i32 = 0x02;
+    const B_MAP_FIXED: i32 = 0x10;
+    const B_MAP_ANONYMOUS: i32 = 0x20;
+    const B_MAP_NORESERVE: i32 = 0x4000;
+
+    let mut out = 0;
+    match flags & B_MAP_TYPE {
+        B_MAP_SHARED => out |= libc::MAP_SHARED,
+        // MAP_PRIVATE, and MAP_SHARED_VALIDATE (3) which has no Darwin flag.
+        B_MAP_PRIVATE | 3 => out |= libc::MAP_PRIVATE,
+        _ => {}
+    }
+    if flags & B_MAP_FIXED != 0 { out |= libc::MAP_FIXED; }
+    if flags & B_MAP_ANONYMOUS != 0 { out |= libc::MAP_ANON; }
+    if flags & B_MAP_NORESERVE != 0 { out |= libc::MAP_NORESERVE; }
+    // Deliberately drop: MAP_GROWSDOWN, MAP_DENYWRITE, MAP_EXECUTABLE,
+    // MAP_LOCKED, MAP_POPULATE, MAP_NONBLOCK, MAP_STACK, MAP_HUGETLB,
+    // MAP_SYNC, MAP_FIXED_NOREPLACE — each collides with an unrelated Darwin
+    // bit (e.g. 0x800 is MAP_JIT, 0x8000 is MAP_32BIT) or is unsupported.
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn to_host_mmap_flags(flags: i32) -> i32 {
+    flags
+}
+
 pub unsafe extern "C" fn mmap(addr: *mut c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void {
-    libc::mmap(addr, length, prot, flags, fd, offset)
+    let host_flags = to_host_mmap_flags(flags);
+    let r = libc::mmap(addr, length, prot, host_flags, fd, offset);
+    if r == libc::MAP_FAILED {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        log::warn!("shim mmap failed: addr={:?} len={:#x} prot={:#x} flags={:#x} host_flags={:#x} fd={} off={:#x} errno={}",
+            addr, length, prot, flags, host_flags, fd, offset, e);
+        crate::errno::__set_errno(crate::errno::to_bionic_errno(e));
+    }
+    r
 }
 pub unsafe extern "C" fn munmap(addr: *mut c_void, length: usize) -> i32 { libc::munmap(addr, length) }
 pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32 { libc::mprotect(addr, length, prot) }
