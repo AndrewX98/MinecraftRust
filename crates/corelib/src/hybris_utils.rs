@@ -92,7 +92,7 @@ pub unsafe extern "C" fn mc_hybris_load_library_os(
     }
     for i in 0..extra_syms_len {
         let e = unsafe { &*extra_syms.add(i) };
-        if e.name.is_null() {
+        if e.name.is_null() || e.addr.is_null() {
             continue;
         }
         if let Ok(n) = unsafe { CStr::from_ptr(e.name).to_str() } {

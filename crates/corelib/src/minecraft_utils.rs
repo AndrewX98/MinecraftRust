@@ -162,13 +162,40 @@ pub unsafe fn get_libc_symbols() -> HashMap<String, *mut c_void> {
 pub unsafe fn load_lib_m() -> *mut c_void {
     let names = names_ptrs(LIB_M_SYMS);
     let val = match names {
-        Some((owned, ptrs)) => crate::hybris_utils::mc_hybris_load_library_os(
-            c"libm.so".as_ptr(),
-            c"libm.so.6".as_ptr(),
-            ptrs.as_ptr() as *mut *const c_char,
-            std::ptr::null(),
-            0,
-        ),
+        Some((_owned, ptrs)) => {
+            #[cfg(target_os = "macos")]
+            {
+                // macOS: libm lives in libm.dylib; sincos/sincosf are exported
+                // as __sincos/__sincosf (mirrors upstream minecraft_utils.cpp:56).
+                let extras = [
+                    crate::hybris_utils::HybrisSym {
+                        name: c"sincos".as_ptr(),
+                        addr: libc::dlsym(libc::RTLD_DEFAULT, c"__sincos".as_ptr()),
+                    },
+                    crate::hybris_utils::HybrisSym {
+                        name: c"sincosf".as_ptr(),
+                        addr: libc::dlsym(libc::RTLD_DEFAULT, c"__sincosf".as_ptr()),
+                    },
+                ];
+                crate::hybris_utils::mc_hybris_load_library_os(
+                    c"libm.so".as_ptr(),
+                    c"libm.dylib".as_ptr(),
+                    ptrs.as_ptr() as *mut *const c_char,
+                    extras.as_ptr(),
+                    extras.len(),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                crate::hybris_utils::mc_hybris_load_library_os(
+                    c"libm.so".as_ptr(),
+                    c"libm.so.6".as_ptr(),
+                    ptrs.as_ptr() as *mut *const c_char,
+                    std::ptr::null(),
+                    0,
+                )
+            }
+        }
         None => std::ptr::null_mut(),
     };
     if val.is_null() {
@@ -180,10 +207,14 @@ pub unsafe fn load_lib_m() -> *mut c_void {
 /// `MinecraftUtils::setupHybris` (`minecraft_utils.cpp:148`): load libz, then
 /// register the mod API.
 pub unsafe fn setup_hybris() {
-    if let Some((owned, ptrs)) = names_ptrs(LIB_Z_SYMS) {
+    if let Some((_owned, ptrs)) = names_ptrs(LIB_Z_SYMS) {
+        #[cfg(target_os = "macos")]
+        let zpath = c"libz.dylib";
+        #[cfg(not(target_os = "macos"))]
+        let zpath = c"libz.so.1";
         crate::hybris_utils::mc_hybris_load_library_os(
             c"libz.so".as_ptr(),
-            c"libz.so.1".as_ptr(),
+            zpath.as_ptr(),
             ptrs.as_ptr() as *mut *const c_char,
             std::ptr::null(),
             0,

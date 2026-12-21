@@ -116,7 +116,7 @@ pub fn resolve_symbol(name: &str) -> Option<usize> {
     // glibc symbols (printf, ...). Resolve them from the default namespace
     // instead of ELF-loading the host libraries ourselves.
     let cname = std::ffi::CString::new(name).ok()?;
-    let addr = unsafe { libc::dlsym(std::ptr::null_mut(), cname.as_ptr()) };
+    let addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
     if addr.is_null() {
         None
     } else {
@@ -513,7 +513,7 @@ fn load_library_internal(
                             }
                             let resolved = match std::ffi::CString::new(sym_name) {
                                 Ok(cname) => {
-                                    let addr = unsafe { libc::dlsym(std::ptr::null_mut(), cname.as_ptr()) };
+                                    let addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
                                     if addr.is_null() { None } else { Some(addr as usize) }
                                 }
                                 Err(_) => None,
@@ -1896,7 +1896,7 @@ fn load_library_internal_no_ctors(
                 }
                 let resolved = match std::ffi::CString::new(sym_name) {
                     Ok(cname) => {
-                        let addr = unsafe { libc::dlsym(std::ptr::null_mut(), cname.as_ptr()) };
+                        let addr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
                         if addr.is_null() { None } else { Some(addr as usize) }
                     }
                     Err(_) => None,
