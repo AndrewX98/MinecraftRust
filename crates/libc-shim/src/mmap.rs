@@ -51,7 +51,35 @@ pub unsafe extern "C" fn mmap(addr: *mut c_void, length: usize, prot: i32, flags
     r
 }
 pub unsafe extern "C" fn munmap(addr: *mut c_void, length: usize) -> i32 { libc::munmap(addr, length) }
-pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32 { libc::mprotect(addr, length, prot) }
+pub unsafe extern "C" fn mprotect(addr: *mut c_void, length: usize, prot: i32) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin requires host-page (16 KiB on Apple silicon) alignment while
+        // Android code may only align to 4 KiB.
+        let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        if ps > 0x1000 && !addr.is_null() && length > 0 {
+            let a = addr as usize;
+            if (a & (ps - 1)) != 0 || (length & (ps - 1)) != 0 {
+                let start = a & !(ps - 1);
+                let end = a.checked_add(length).and_then(|e| e.checked_add(ps - 1)).map(|e| e & !(ps - 1));
+                if let Some(end) = end {
+                    let r = libc::mprotect(start as *mut c_void, end - start, prot);
+                    if r != 0 {
+                        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+                        crate::errno::__set_errno(crate::errno::to_bionic_errno(e));
+                    }
+                    return r;
+                }
+            }
+        }
+    }
+    let r = libc::mprotect(addr, length, prot);
+    if r != 0 {
+        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL);
+        crate::errno::__set_errno(crate::errno::to_bionic_errno(e));
+    }
+    r
+}
 pub unsafe extern "C" fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32 { libc::madvise(addr, length, advice) }
 pub unsafe extern "C" fn msync(addr: *mut c_void, length: usize, flags: i32) -> i32 { libc::msync(addr, length, flags) }
 pub unsafe extern "C" fn mlock(addr: *const c_void, len: usize) -> i32 { libc::mlock(addr, len) }
