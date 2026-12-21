@@ -22,9 +22,11 @@ const AAUDIO_FORMAT_PCM_I24_PACKED: i32 = 3;
 const AAUDIO_FORMAT_PCM_I32: i32 = 4;
 
 // Values from NDK aaudio/AAudio.h (enum order matters to FMOD).
+const AAUDIO_STREAM_STATE_OPEN: i32 = 2;
 const AAUDIO_STREAM_STATE_STARTED: i32 = 4;
 const AAUDIO_STREAM_STATE_STOPPED: i32 = 10;
 const AAUDIO_STREAM_STATE_CLOSED: i32 = 12;
+const AAUDIO_ERROR_TIMEOUT: i32 = -885; // AAUDIO_ERROR_TIMEOUT from AAudio.h
 
 type AudioDataCallback = extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32);
 type AudioErrorCallback = extern "C" fn(*mut c_void, *mut c_void, i32);
@@ -55,7 +57,8 @@ struct FakeAudioStream {
     audio_buffer: *mut c_void,
     audio_buffer_size: usize,
     playback_thread: Option<JoinHandle<()>>,
-    started: Arc<AtomicBool>,
+    // AAudioStream state machine (OPEN -> STARTED -> STOPPED -> CLOSED).
+    state: AtomicI32,
     running: Arc<AtomicBool>,
 }
 
@@ -125,7 +128,7 @@ extern "C" fn aaudio_open_stream(
         audio_buffer: std::ptr::null_mut(),
         audio_buffer_size: 0,
         playback_thread: None,
-        started: Arc::new(AtomicBool::new(false)),
+        state: AtomicI32::new(AAUDIO_STREAM_STATE_OPEN),
         running: Arc::new(AtomicBool::new(false)),
     });
     let s = Box::into_raw(s);
@@ -242,7 +245,7 @@ extern "C" fn aaudio_stream_close(stream: *mut FakeAudioStream) -> i32 {
     }
     let stream = unsafe { &mut *stream };
     stream.running.store(false, Ordering::SeqCst);
-    stream.started.store(false, Ordering::SeqCst);
+    stream.state.store(AAUDIO_STREAM_STATE_CLOSED, Ordering::SeqCst);
     if let Some(h) = stream.playback_thread.take() {
         let _ = h.join();
     }
@@ -324,6 +327,7 @@ extern "C" fn aaudio_stream_request_stop(stream: *mut FakeAudioStream) -> i32 {
     }
     let stream = unsafe { &mut *stream };
     stream.running.store(false, Ordering::SeqCst);
+    stream.state.store(AAUDIO_STREAM_STATE_STOPPED, Ordering::SeqCst);
     if let Some(h) = stream.playback_thread.take() {
         let _ = h.join();
     }
@@ -369,14 +373,10 @@ extern "C" fn aaudio_stream_builder_set_performance_mode(
 }
 
 extern "C" fn aaudio_stream_get_state(stream: *mut FakeAudioStream) -> i32 {
-    if stream.is_null() || !unsafe { (*stream).started.load(Ordering::SeqCst) } {
+    if stream.is_null() {
         return AAUDIO_STREAM_STATE_CLOSED;
     }
-    if unsafe { (*stream).running.load(Ordering::SeqCst) } {
-        AAUDIO_STREAM_STATE_STARTED
-    } else {
-        AAUDIO_STREAM_STATE_STOPPED
-    }
+    unsafe { (*stream).state.load(Ordering::SeqCst) }
 }
 
 extern "C" fn aaudio_stream_get_format(stream: *mut FakeAudioStream) -> i32 {
@@ -408,18 +408,27 @@ extern "C" fn aaudio_stream_wait_for_state_change(
     if stream.is_null() {
         return AAUDIO_OK;
     }
-    let state = aaudio_stream_get_state(stream);
-    if !next_state.is_null() {
-        unsafe { *next_state = state };
+    let timeout = if timeout_nanos > 0 {
+        Duration::from_nanos(timeout_nanos as u64)
+    } else {
+        Duration::ZERO
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let state = aaudio_stream_get_state(stream);
+        if state != input_state {
+            if !next_state.is_null() {
+                unsafe { *next_state = state };
+            }
+            return AAUDIO_OK;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return AAUDIO_ERROR_TIMEOUT;
+        }
+        let remaining = deadline - now;
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
     }
-    // Our stub transitions happen synchronously; if the caller is still
-    // waiting for a different state, do a short bounded wait instead of
-    // busy-spinning.
-    if state == input_state && timeout_nanos > 0 {
-        let us = (timeout_nanos / 1000).clamp(50, 1_000) as u64;
-        std::thread::sleep(Duration::from_micros(us));
-    }
-    AAUDIO_OK
 }
 
 extern "C" fn aaudio_stream_request_start(stream: *mut FakeAudioStream) -> i32 {
@@ -438,7 +447,7 @@ extern "C" fn aaudio_stream_request_start(stream: *mut FakeAudioStream) -> i32 {
         stream.data_callback,
         stream.data_callback_user,
     );
-    stream.started.store(true, Ordering::SeqCst);
+    stream.state.store(AAUDIO_STREAM_STATE_STARTED, Ordering::SeqCst);
     stream.running.store(true, Ordering::SeqCst);
     crate::jni::audio::rust_audio_start(stream.channel_count, stream.sample_rate);
     let data_callback = stream.data_callback;
