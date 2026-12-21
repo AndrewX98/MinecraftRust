@@ -98,7 +98,12 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
         return Err(LoadError::NoLoadSegments);
     }
 
-    let page_size = 0x1000;
+    // macOS arm64 uses 16 KiB pages; Apple silicon requires mmap/mprotect
+    // addresses to be aligned to the host page size (4 KiB fails with EINVAL).
+    let page_size = {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if ps > 0 { ps as usize } else { 0x1000 }
+    };
     let aligned_total = (total_size + page_size - 1) & !(page_size - 1);
     let addr = unsafe {
         libc::mmap(

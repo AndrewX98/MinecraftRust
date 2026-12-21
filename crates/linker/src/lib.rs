@@ -124,6 +124,11 @@ pub fn resolve_symbol(name: &str) -> Option<usize> {
     }
 }
 
+fn host_page_size() -> usize {
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps > 0 { ps as usize } else { 0x1000 }
+}
+
 pub fn init() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
@@ -562,12 +567,13 @@ fn load_library_internal(
                     };
 
                     // Restore segment protections per original LOAD flags.
-                    // Use page-aligned addresses/sizes to match kernel mprotect requirements.
-                    const PAGE_MASK: usize = 0xfff;
+                    // Use host-page-aligned addresses/sizes to match kernel mprotect
+                    // requirements (16 KiB pages on Apple silicon).
+                    let page_mask = host_page_size() - 1;
                     for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
-                        let aligned_start = seg_addr & !PAGE_MASK;
+                        let aligned_start = seg_addr & !page_mask;
                         let end = seg_addr + seg_size;
-                        let aligned_end = (end + PAGE_MASK) & !PAGE_MASK;
+                        let aligned_end = (end + page_mask) & !page_mask;
                         let aligned_len = aligned_end - aligned_start;
                         unsafe {
                             libc::mprotect(
@@ -618,9 +624,9 @@ fn load_library_internal(
 
                     // Apply RELRO after constructors have finished (they may write GOT entries)
                     if let Some((relro_addr, relro_size)) = relro {
-                        let aligned_start = relro_addr & !PAGE_MASK;
+                        let aligned_start = relro_addr & !page_mask;
                         let end = relro_addr + relro_size;
-                        let aligned_end = (end + PAGE_MASK) & !PAGE_MASK;
+                        let aligned_end = (end + page_mask) & !page_mask;
                         let aligned_len = aligned_end - aligned_start;
                         unsafe {
                             libc::mprotect(
@@ -1447,10 +1453,10 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
     // Temporarily make RELRO writable — the no-ctors loader applied RELRO
     // before constructors ran, but constructors may write GOT entries.
     if let Some((relro_addr, relro_size)) = relro_info {
-        const PAGE_SIZE: usize = 0x1000;
-        let aligned_start = relro_addr & !(PAGE_SIZE - 1);
+        let page_size = host_page_size();
+        let aligned_start = relro_addr & !(page_size - 1);
         let offset = relro_addr - aligned_start;
-        let aligned_size = ((relro_size + offset + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
+        let aligned_size = ((relro_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);
         unsafe {
             libc::mprotect(aligned_start as *mut libc::c_void, aligned_size,
                            libc::PROT_READ | libc::PROT_WRITE);
@@ -1479,10 +1485,10 @@ pub unsafe extern "C" fn linker_rust_call_init_functions(name: *const libc::c_ch
                name, init_addr, init_array_len);
     // Re-apply RELRO read-only
     if let Some((relro_addr, relro_size)) = relro_info {
-        const PAGE_SIZE: usize = 0x1000;
-        let aligned_start = relro_addr & !(PAGE_SIZE - 1);
+        let page_size = host_page_size();
+        let aligned_start = relro_addr & !(page_size - 1);
         let offset = relro_addr - aligned_start;
-        let aligned_size = ((relro_size + offset + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
+        let aligned_size = ((relro_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);
         unsafe {
             libc::mprotect(aligned_start as *mut libc::c_void, aligned_size, libc::PROT_READ);
         }
@@ -1934,11 +1940,11 @@ fn load_library_internal_no_ctors(
         }
         // Restore per-segment protections (text -> r-x, data -> rw-, etc.)
         // mprotect(2) requires addr to be page-aligned, so align each segment.
-        const PAGE_SIZE: usize = 0x1000;
+        let page_size = host_page_size();
         for &(seg_addr, seg_size, seg_prot) in &loaded.soinfo.load_segments {
-            let aligned_start = seg_addr & !(PAGE_SIZE - 1);
+            let aligned_start = seg_addr & !(page_size - 1);
             let offset = seg_addr - aligned_start;
-            let aligned_size = ((seg_size + offset + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
+            let aligned_size = ((seg_size + offset + page_size - 1) & !(page_size - 1)).max(page_size);
             unsafe {
                 libc::mprotect(aligned_start as *mut libc::c_void, aligned_size, seg_prot);
             }
@@ -1946,9 +1952,9 @@ fn load_library_internal_no_ctors(
 
         // Apply RELRO on top of segment protections (limits RELRO range to read-only)
         if let Some((relro_addr, relro_size)) = loaded.soinfo.pt_gnu_relro {
-            let relro_aligned_start = relro_addr & !(PAGE_SIZE - 1);
+            let relro_aligned_start = relro_addr & !(page_size - 1);
             let relro_offset = relro_addr - relro_aligned_start;
-            let relro_aligned_size = ((relro_size + relro_offset + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)).max(PAGE_SIZE);
+            let relro_aligned_size = ((relro_size + relro_offset + page_size - 1) & !(page_size - 1)).max(page_size);
             unsafe {
                 libc::mprotect(relro_aligned_start as *mut libc::c_void, relro_aligned_size, libc::PROT_READ);
             }
