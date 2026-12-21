@@ -150,7 +150,7 @@ jobs:
               proc = target.Launch(info, err)
               print("LLDB_PY: launch err=%r state=%s pid=%d" % (err.GetCString(), proc.GetState(), proc.GetProcessID()))
               if proc.IsValid() and proc.GetState() == lldb.eStateStopped:
-                  print("LLDB_PY: stopped status=%r selected=%s" % (proc.GetStatus(), proc.GetSelectedThread().GetIndexID()))
+                  print("LLDB_PY: stopped state=%s selected=%s" % (proc.GetState(), proc.GetSelectedThread().GetIndexID()))
                   for i in range(proc.GetNumThreads()):
                       t = proc.GetThreadAtIndex(i)
                       try:

@@ -733,10 +733,34 @@ pub static GL_CLEAR_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub static GL_DRAW_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 unsafe extern "C" fn debug_gl_clear(mask: u32) {
-    GL_CLEAR_COUNT.fetch_add(1, Ordering::Relaxed);
+    let count = GL_CLEAR_COUNT.fetch_add(1, Ordering::Relaxed);
+    if let Some(gi) = REAL_GL_GET_INTEGERV.load(Ordering::SeqCst).as_ref() {
+        let get_int: extern "C" fn(u32, *mut i32) = std::mem::transmute(gi);
+        let mut fb = 0i32;
+        let mut vp = [0i32; 4];
+        let mut sc = [0i32; 4];
+        get_int(GL_FRAMEBUFFER_BINDING, &mut fb);
+        get_int(GL_VIEWPORT, vp.as_mut_ptr());
+        get_int(0x0C10, sc.as_mut_ptr());
+        log::info!(
+            "GL clear #{} mask=0x{:x} fbo={} vp={:?} scissor={:?}",
+            count + 1, mask, fb, vp, sc
+        );
+    }
     if let Some(f) = REAL_GL_CLEAR.load(Ordering::SeqCst).as_ref() {
         let real: extern "C" fn(u32) = std::mem::transmute(f);
         real(mask);
+    }
+}
+
+unsafe extern "C" fn debug_gl_bind_framebuffer(target: u32, framebuffer: u32) {
+    log::info!(
+        "GL bindFramebuffer target=0x{:x} fb={} clears={}",
+        target, framebuffer, GL_CLEAR_COUNT.load(Ordering::Relaxed)
+    );
+    if let Some(f) = REAL_GL_BIND_FRAMEBUFFER.load(Ordering::SeqCst).as_ref() {
+        let real: extern "C" fn(u32, u32) = std::mem::transmute(f);
+        real(target, framebuffer);
     }
 }
 
@@ -1456,6 +1480,12 @@ pub unsafe extern "C" fn fake_egl_setup_gl_overrides() {
     // Count-only wrappers: call through to real GL (never drop draws). Used to
     // diagnose whether the game issues clears/draws to the default framebuffer.
     init_gl_debug_functions();
+    if !REAL_GL_BIND_FRAMEBUFFER.load(Ordering::SeqCst).is_null() {
+        overrides.insert(
+            "glBindFramebuffer".into(),
+            SendPtr(debug_gl_bind_framebuffer as *mut c_void),
+        );
+    }
     if !REAL_GL_CLEAR.load(Ordering::SeqCst).is_null() {
         overrides.insert(
             "glClear".into(),
