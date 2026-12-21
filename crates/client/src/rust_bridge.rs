@@ -133,6 +133,13 @@ static GL_SHADER_SOURCE_ORIG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_
 static GL_LINK_PROGRAM_ORIG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static GL_USE_PROGRAM_ORIG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static GL_BIND_BUFFER_ORIG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_GL_COMPILE_SHADER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_GL_GET_SHADER_IV: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static REAL_GL_GET_SHADER_INFO_LOG: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Last source passed to glShaderSource for each shader id (for compile-failure diagnostics).
+static SHADER_SOURCES: LazyLock<Mutex<HashMap<u32, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Program → VAO mapping
 static VAO_MAP: LazyLock<Mutex<HashMap<u32, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -186,10 +193,17 @@ pub unsafe extern "C" fn mc_glcorepatch_install_gl(
     GL_USE_PROGRAM_ORIG.store(resolver(c"glUseProgram".as_ptr()), Ordering::SeqCst);
     GL_BIND_BUFFER_ORIG.store(resolver(c"glBindBuffer".as_ptr()), Ordering::SeqCst);
 
+    REAL_GL_COMPILE_SHADER.store(resolver(c"glCompileShader".as_ptr()), Ordering::SeqCst);
+    REAL_GL_GET_SHADER_IV.store(resolver(c"glGetShaderiv".as_ptr()), Ordering::SeqCst);
+    REAL_GL_GET_SHADER_INFO_LOG.store(resolver(c"glGetShaderInfoLog".as_ptr()), Ordering::SeqCst);
+
     add_override(c"glShaderSource".as_ptr(), mc_glcorepatch_gl_shader_source as *mut c_void);
     add_override(c"glLinkProgram".as_ptr(), mc_glcorepatch_gl_link_program as *mut c_void);
     add_override(c"glUseProgram".as_ptr(), mc_glcorepatch_gl_use_program as *mut c_void);
     add_override(c"glBindBuffer".as_ptr(), mc_glcorepatch_gl_bind_buffer as *mut c_void);
+    if !REAL_GL_COMPILE_SHADER.load(Ordering::SeqCst).is_null() {
+        add_override(c"glCompileShader".as_ptr(), debug_gl_compile_shader as *mut c_void);
+    }
 }
 
 /// Static C string for the desktop GL version string.
@@ -205,16 +219,93 @@ pub unsafe extern "C" fn mc_glcorepatch_gl_shader_source(
     let orig: extern "C" fn(u32, u32, *mut *const c_char, *mut c_int) =
         std::mem::transmute(GL_SHADER_SOURCE_ORIG.load(Ordering::SeqCst));
 
-    // Replace "#version 300 es" with "#version 410"
-    if !length.is_null() && *length > 0 && !string.is_null() && !(*string).is_null() {
-        let s = CStr::from_ptr(*string);
-        if s.to_bytes() == b"#version 300 es" {
-            *string = VERSION_410.as_ptr() as *const c_char;
-            *length = 12; // strlen("#version 410\n")
-        }
+    if string.is_null() || count == 0 {
+        orig(shader, count, string, length);
+        return;
     }
 
-    orig(shader, count, string, length);
+    // Reassemble the source strings submitted by the game. GLES shaders are
+    // compiled for desktop GL by replacing the `#version 300 es` directive.
+    let mut src: Vec<u8> = Vec::new();
+    for i in 0..count as usize {
+        let sp = *string.add(i);
+        if sp.is_null() {
+            continue;
+        }
+        let bytes = if length.is_null() {
+            CStr::from_ptr(sp).to_bytes()
+        } else {
+            let l = *length.add(i);
+            if l < 0 {
+                CStr::from_ptr(sp).to_bytes()
+            } else {
+                std::slice::from_raw_parts(sp as *const u8, l as usize)
+            }
+        };
+        src.extend_from_slice(bytes);
+    }
+
+    // Replace leading GLSL ES version directive (allow whitespace / BOM).
+    let text = String::from_utf8_lossy(&src);
+    let trimmed_start = text.trim_start_matches([' ', '\t', '\r', '\n', '\u{feff}']);
+    let rewritten: String = if let Some(rest) = trimmed_start.strip_prefix("#version 300 es") {
+        format!("{}{}{}", &text[..text.len() - trimmed_start.len()], "#version 410", rest)
+    } else if let Some(rest) = trimmed_start.strip_prefix("#version 310 es") {
+        format!("{}{}{}", &text[..text.len() - trimmed_start.len()], "#version 410", rest)
+    } else if let Some(rest) = trimmed_start.strip_prefix("#version 320 es") {
+        format!("{}{}{}", &text[..text.len() - trimmed_start.len()], "#version 410", rest)
+    } else {
+        text.into_owned()
+    };
+
+    let mut buf = rewritten.into_bytes();
+    buf.push(0);
+    let src_len = (buf.len() - 1) as c_int;
+    let mut ptr = buf.as_ptr() as *const c_char;
+    let mut len = src_len;
+    orig(shader, 1, &mut ptr, &mut len);
+
+    // Record the exact source we submitted so compile failures can be logged.
+    if let Ok(mut m) = SHADER_SOURCES.lock() {
+        m.insert(shader, String::from_utf8_lossy(&buf[..src_len as usize]).into_owned());
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn debug_gl_compile_shader(shader: u32) {
+    let orig: extern "C" fn(u32) =
+        std::mem::transmute(REAL_GL_COMPILE_SHADER.load(Ordering::SeqCst));
+    orig(shader);
+
+    let get_iv_ptr = REAL_GL_GET_SHADER_IV.load(Ordering::SeqCst);
+    let info_ptr = REAL_GL_GET_SHADER_INFO_LOG.load(Ordering::SeqCst);
+    if get_iv_ptr.is_null() || info_ptr.is_null() {
+        return;
+    }
+    let get_iv: extern "C" fn(u32, u32, *mut i32) = std::mem::transmute(get_iv_ptr);
+    let mut status: i32 = 0;
+    get_iv(shader, 0x8B81, &mut status); // GL_COMPILE_STATUS
+    if status == 0 {
+        let mut len: i32 = 0;
+        get_iv(shader, 0x8B84, &mut len); // GL_INFO_LOG_LENGTH
+        let mut buf = vec![0u8; (len.max(1) as usize).min(16384)];
+        let get_log: extern "C" fn(u32, i32, *mut i32, *mut u8) = std::mem::transmute(info_ptr);
+        get_log(shader, buf.len() as i32, std::ptr::null_mut(), buf.as_mut_ptr());
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let msg = String::from_utf8_lossy(&buf[..end]);
+        let src = SHADER_SOURCES
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&shader).cloned())
+            .unwrap_or_default();
+        log::error!(
+            "[GL] SHADER COMPILE FAILED id={} info={:?}\n--- source ({} bytes) ---\n{}\n--- end ---",
+            shader,
+            msg,
+            src.len(),
+            src
+        );
+    }
 }
 
 #[no_mangle]
