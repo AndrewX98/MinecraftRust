@@ -188,6 +188,39 @@ fn register_build_version_class(env: *mut JNIEnv) {
     let cls = unsafe { jnivm_find_class(env, b"android/os/Build$VERSION\0".as_ptr() as *const c_char) };
     if cls.is_null() { return; }
     unsafe { jnivm_register_natives(env, cls, methods.as_ptr(), methods.len() as jint); }
+
+    // The native game reads android/os/Build$VERSION's *static fields*
+    // SDK_INT (I) and RELEASE (String), not these getter methods. C++
+    // registers them as real fields (jni_descriptors.cpp); populate the
+    // libjnivm-sys static-field store so reads return 32 / "AndroidX".
+    let iface = get_iface(env);
+    if !iface.is_null() {
+        unsafe {
+            if let (Some(get_fid), Some(set_int), Some(set_obj)) = (
+                (*iface).GetStaticFieldID,
+                (*iface).SetStaticIntField,
+                (*iface).SetStaticObjectField,
+            ) {
+                let fid_int = get_fid(
+                    env, cls,
+                    b"SDK_INT\0".as_ptr() as *const c_char,
+                    b"I\0".as_ptr() as *const c_char,
+                );
+                if !fid_int.is_null() {
+                    set_int(env, cls, fid_int, 32);
+                }
+                let fid_rel = get_fid(
+                    env, cls,
+                    b"RELEASE\0".as_ptr() as *const c_char,
+                    b"Ljava/lang/String;\0".as_ptr() as *const c_char,
+                );
+                if !fid_rel.is_null() {
+                    let rel = new_jstring(env, "AndroidX");
+                    set_obj(env, cls, fid_rel, rel as jobject);
+                }
+            }
+        }
+    }
 }
 
 // ================================================================
@@ -336,12 +369,76 @@ fn register_context_class(env: *mut JNIEnv) {
 // com/mojang/minecraftpe/HardwareInformation
 // ================================================================
 
-unsafe extern "C" fn HardwareInfo_getAndroidVersion(env: *mut JNIEnv, _clazz: jclass) -> jstring {
+unsafe extern "C" fn HardwareInfo_getAndroidVersion(env: *mut JNIEnv, _self_: jobject) -> jstring {
     new_jstring(env, "Linux")
 }
 
 unsafe extern "C" fn HardwareInfo_getInstallerPackageName(env: *mut JNIEnv, _self_: jobject) -> jstring {
     new_jstring(env, "com.mojang.minecraftpe")
+}
+
+// C++ FakeJni auto-stubs unresolved methods with non-null default objects;
+// the Rust VM returns null/0. Implement the HardwareInformation getters the
+// game caches/reads so device info is deterministic and non-null.
+unsafe extern "C" fn HardwareInfo_getBoard(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "android-x86_64")
+}
+unsafe extern "C" fn HardwareInfo_getCPUFeatures(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "sse2,ssse3,sse4.1,sse4.2")
+}
+unsafe extern "C" fn HardwareInfo_getCPUName(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "x86_64")
+}
+unsafe extern "C" fn HardwareInfo_getCPUType(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "x86_64")
+}
+unsafe extern "C" fn HardwareInfo_getDeviceModelName(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "Linux")
+}
+unsafe extern "C" fn HardwareInfo_getLocale(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "en")
+}
+unsafe extern "C" fn HardwareInfo_getNumClusters(_env: *mut JNIEnv, _self_: jobject) -> jint {
+    1
+}
+fn hardware_cores() -> jint {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(i32::MAX as usize) as jint
+}
+unsafe extern "C" fn HardwareInfo_getNumCores(_env: *mut JNIEnv, _self_: jobject) -> jint {
+    hardware_cores()
+}
+unsafe extern "C" fn HardwareInfo_getPerformanceCoreCount(_env: *mut JNIEnv, _self_: jobject) -> jint {
+    hardware_cores()
+}
+unsafe extern "C" fn HardwareInfo_getSerialNumber(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "unknown")
+}
+unsafe extern "C" fn HardwareInfo_getSoCName(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "x86_64")
+}
+unsafe extern "C" fn HardwareInfo_getSystemFeatureVersion(_env: *mut JNIEnv, _self_: jobject, _name: jstring) -> jint {
+    0
+}
+unsafe extern "C" fn HardwareInfo_getIsRooted(_env: *mut JNIEnv, _self_: jobject) -> jboolean {
+    0
+}
+unsafe extern "C" fn HardwareInfo_getSecureId(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "c91a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8")
+}
+unsafe extern "C" fn HardwareInfo_getSignaturesHashCode(_env: *mut JNIEnv, _self_: jobject) -> jint {
+    0
+}
+unsafe extern "C" fn HardwareInfo_getVulkanDeqpLevel(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "")
+}
+unsafe extern "C" fn HardwareInfo_getVulkanHardwareVersion(env: *mut JNIEnv, _self_: jobject) -> jstring {
+    new_jstring(env, "")
+}
+unsafe extern "C" fn HardwareInfo_getCPUInfo(_env: *mut JNIEnv, _self_: jobject) -> jobject {
+    Box::into_raw(Box::new(0u8)) as jobject
+}
+unsafe extern "C" fn HardwareInfo_CPUInfo_getCPULine(env: *mut JNIEnv, _self_: jobject, _line: jstring) -> jstring {
+    new_jstring(env, "")
 }
 
 fn register_hardware_info_class(env: *mut JNIEnv) {
@@ -356,10 +453,110 @@ fn register_hardware_info_class(env: *mut JNIEnv) {
             signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
             fnPtr: HardwareInfo_getInstallerPackageName as *mut std::ffi::c_void,
         },
+        JNINativeMethod {
+            name: b"getBoard\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getBoard as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getCPUFeatures\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getCPUFeatures as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getCPUInfo\0".as_ptr() as *const c_char,
+            signature: b"()Lcom/mojang/minecraftpe/HardwareInformation$CPUInfo;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getCPUInfo as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getCPUName\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getCPUName as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getCPUType\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getCPUType as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getDeviceModelName\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getDeviceModelName as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getLocale\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getLocale as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getNumClusters\0".as_ptr() as *const c_char,
+            signature: b"()I\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getNumClusters as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getNumCores\0".as_ptr() as *const c_char,
+            signature: b"()I\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getNumCores as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getPerformanceCoreCount\0".as_ptr() as *const c_char,
+            signature: b"()I\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getPerformanceCoreCount as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getSerialNumber\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getSerialNumber as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getSoCName\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getSoCName as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getSystemFeatureVersion\0".as_ptr() as *const c_char,
+            signature: b"(Ljava/lang/String;)I\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getSystemFeatureVersion as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getIsRooted\0".as_ptr() as *const c_char,
+            signature: b"()Z\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getIsRooted as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getSecureId\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getSecureId as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getSignaturesHashCode\0".as_ptr() as *const c_char,
+            signature: b"()I\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getSignaturesHashCode as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getVulkanDeqpLevel\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getVulkanDeqpLevel as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getVulkanHardwareVersion\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: HardwareInfo_getVulkanHardwareVersion as *mut std::ffi::c_void,
+        },
     ];
     let cls = unsafe { jnivm_find_class(env, b"com/mojang/minecraftpe/HardwareInformation\0".as_ptr() as *const c_char) };
     if cls.is_null() { return; }
     unsafe { jnivm_register_natives(env, cls, methods.as_ptr(), methods.len() as jint); }
+
+    let cpu_methods = [JNINativeMethod {
+        name: b"getCPULine\0".as_ptr() as *const c_char,
+        signature: b"(Ljava/lang/String;)Ljava/lang/String;\0".as_ptr() as *const c_char,
+        fnPtr: HardwareInfo_CPUInfo_getCPULine as *mut std::ffi::c_void,
+    }];
+    let cpu_cls = unsafe { jnivm_find_class(env, b"com/mojang/minecraftpe/HardwareInformation$CPUInfo\0".as_ptr() as *const c_char) };
+    if !cpu_cls.is_null() {
+        unsafe { jnivm_register_natives(env, cpu_cls, cpu_methods.as_ptr(), cpu_methods.len() as jint); }
+    }
 }
 
 // ================================================================

@@ -18,7 +18,7 @@ pub unsafe extern "C" fn jni_NewObject(_env: *mut JNIEnv, _clazz: jclass, _mid: 
     obj
 }
 
-unsafe fn invoke_init(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, obj: jobject, args: *mut jvalue) {
+unsafe fn invoke_init(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, obj: jobject, args: *mut jvalue, va_list_args: bool) {
     if clazz.is_null() || mid.is_null() || obj.is_null() { return; }
     if let Some(cls_name) = get_class_name_from_handle(clazz) {
         let state = jvm_state().lock().unwrap();
@@ -31,7 +31,11 @@ unsafe fn invoke_init(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, obj: jobj
             }
             if let Some(f) = cls.methods.iter().find(|((n, _s), _)| n == "<init>").map(|(_, &f)| f) {
                 drop(state);
-                let (a1, a2, a3, a4) = read_va_list_args(args);
+                let (a1, a2, a3, a4) = if va_list_args {
+                    read_va_list_args(args)
+                } else {
+                    read_jvalue_args(args)
+                };
                 type InitFn = unsafe extern "C" fn(*mut JNIEnv, jobject, i64, i64, i64, i64);
                 let f: InitFn = std::mem::transmute(f);
                 f(env, obj, a1, a2, a3, a4);
@@ -42,12 +46,12 @@ unsafe fn invoke_init(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, obj: jobj
 
 pub unsafe extern "C" fn jni_NewObjectV(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, args: *mut jvalue) -> jobject {
     let obj = jni_NewObject(env, clazz, mid, 0, 0, 0, 0);
-    invoke_init(env, clazz, mid, obj, args);
+    invoke_init(env, clazz, mid, obj, args, true);
     obj
 }
 pub unsafe extern "C" fn jni_NewObjectA(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, args: *mut jvalue) -> jobject {
     let obj = jni_NewObject(env, clazz, mid, 0, 0, 0, 0);
-    invoke_init(env, clazz, mid, obj, args);
+    invoke_init(env, clazz, mid, obj, args, false);
     obj
 }
 pub unsafe extern "C" fn jni_AllocObject(_env: *mut JNIEnv, clazz: jclass) -> jobject {

@@ -59,13 +59,14 @@ fn get_interop_class(env: *mut JNIEnv) -> jclass {
 }
 
 fn read_config_file_content() -> String {
-    let data_dir = unsafe {
-        let ptr = crate::path_helper::path_helper_get_primary_data_directory();
-        if ptr.is_null() { return "{}".to_string(); }
-        CStr::from_ptr(ptr).to_string_lossy().into_owned()
-    };
-    let config_path = Path::new(&data_dir).join("assets").join("xboxservices.config");
-    std::fs::read_to_string(&config_path).unwrap_or_else(|_| "{}".to_string())
+    // Match C++ PathHelper::findGameFile("assets/xboxservices.config"):
+    // the config is read from the game directory's assets, not the data dir.
+    if let Some(path) = crate::path_helper::find_game_file("assets/xboxservices.config") {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            return content;
+        }
+    }
+    "{}".to_string()
 }
 
 // 26.x (+Rxapiens) Interop natives. Game declares/requires these and the
@@ -432,10 +433,23 @@ pub unsafe extern "C" fn Java_com_microsoft_xboxlive_LocalStorage_getPath(
 
 pub fn register(env: *mut JNIEnv) {
     let interop_methods = [
+        // DEX declares these with capital letters (GetLocalStoragePath /
+        // ReadConfigFile); native libminecraftpe looks them up verbatim and
+        // errors with "getLocalStoragePath returned a null path" on a miss.
+        JNINativeMethod {
+            name: b"GetLocalStoragePath\0".as_ptr() as *const c_char,
+            signature: b"(Landroid/content/Context;)Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: Java_com_microsoft_xbox_idp_interop_Interop_getLocalStoragePath as *mut c_void,
+        },
         JNINativeMethod {
             name: b"getLocalStoragePath\0".as_ptr() as *const c_char,
             signature: b"(Landroid/content/Context;)Ljava/lang/String;\0".as_ptr() as *const c_char,
             fnPtr: Java_com_microsoft_xbox_idp_interop_Interop_getLocalStoragePath as *mut c_void,
+        },
+        JNINativeMethod {
+            name: b"ReadConfigFile\0".as_ptr() as *const c_char,
+            signature: b"(Landroid/content/Context;)Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: Java_com_microsoft_xbox_idp_interop_Interop_readConfigFile as *mut c_void,
         },
         JNINativeMethod {
             name: b"readConfigFile\0".as_ptr() as *const c_char,
@@ -553,4 +567,49 @@ pub fn register(env: *mut JNIEnv) {
         &xal_init_telemetry,
     );
     reg(b"com/microsoft/xal/androidjava/Storage\0", &xal_storage);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interop_registers_capitalized_dex_names() {
+        unsafe {
+            let vm = jnivm_create_vm();
+            let env = jnivm_get_env(vm);
+            assert!(!env.is_null());
+            register(env);
+            let cls = jnivm_find_class(
+                env,
+                b"com/microsoft/xbox/idp/interop/Interop\0".as_ptr() as *const c_char,
+            );
+            assert!(!cls.is_null());
+            let sig = b"(Landroid/content/Context;)Ljava/lang/String;\0".as_ptr() as *const c_char;
+
+            let mid_cap = jnivm_get_method_id(
+                env,
+                cls,
+                b"GetLocalStoragePath\0".as_ptr() as *const c_char,
+                sig,
+            );
+            assert_eq!(
+                mid_cap as *mut c_void,
+                Java_com_microsoft_xbox_idp_interop_Interop_getLocalStoragePath as *mut c_void,
+                "GetLocalStoragePath must resolve to the native handler"
+            );
+
+            let mid_read = jnivm_get_method_id(
+                env,
+                cls,
+                b"ReadConfigFile\0".as_ptr() as *const c_char,
+                sig,
+            );
+            assert_eq!(
+                mid_read as *mut c_void,
+                Java_com_microsoft_xbox_idp_interop_Interop_readConfigFile as *mut c_void,
+                "ReadConfigFile must resolve to the native handler"
+            );
+        }
+    }
 }

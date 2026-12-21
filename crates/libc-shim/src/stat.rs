@@ -2,10 +2,11 @@
 
 use std::ffi::c_char;
 use crate::types::HostStat;
+use crate::path_rewrite::with_rewritten_path;
 
 pub unsafe extern "C" fn stat(path: *const c_char, buf: *mut HostStat) -> i32 {
     let mut host_buf: libc::stat = std::mem::zeroed();
-    let r = libc::stat(path, &mut host_buf);
+    let r = with_rewritten_path(path, |p| libc::stat(p, &mut host_buf));
     if r == 0 { convert_stat(&host_buf, buf); }
     r
 }
@@ -19,7 +20,7 @@ pub unsafe extern "C" fn fstat(fd: i32, buf: *mut HostStat) -> i32 {
 
 pub unsafe extern "C" fn lstat(path: *const c_char, buf: *mut HostStat) -> i32 {
     let mut host_buf: libc::stat = std::mem::zeroed();
-    let r = libc::lstat(path, &mut host_buf);
+    let r = with_rewritten_path(path, |p| libc::lstat(p, &mut host_buf));
     if r == 0 { convert_stat(&host_buf, buf); }
     r
 }
@@ -50,7 +51,7 @@ pub unsafe extern "C" fn utime(filename: *const c_char, times: *const libc::utim
 pub unsafe extern "C" fn utimes(path: *const c_char, times: *const libc::timeval) -> i32 { libc::utimes(path, times) }
 pub unsafe extern "C" fn utimensat(dirfd: i32, path: *const c_char, times: *const libc::timespec, flags: i32) -> i32 { libc::utimensat(dirfd, path, times, flags) }
 pub unsafe extern "C" fn futimens(fd: i32, times: *const libc::timespec) -> i32 { libc::futimens(fd, times) }
-pub unsafe extern "C" fn statfs(path: *const c_char, buf: *mut libc::statfs) -> i32 { libc::statfs(path, buf) }
+pub unsafe extern "C" fn statfs(path: *const c_char, buf: *mut libc::statfs) -> i32 { with_rewritten_path(path, |p| libc::statfs(p, buf)) }
 pub unsafe extern "C" fn fstatfs(fd: i32, buf: *mut libc::statfs) -> i32 { libc::fstatfs(fd, buf) }
-pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut libc::statvfs) -> i32 { libc::statvfs(path, buf) }
+pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut libc::statvfs) -> i32 { with_rewritten_path(path, |p| libc::statvfs(p, buf)) }
 pub unsafe extern "C" fn fstatvfs(fd: i32, buf: *mut libc::statvfs) -> i32 { libc::fstatvfs(fd, buf) }

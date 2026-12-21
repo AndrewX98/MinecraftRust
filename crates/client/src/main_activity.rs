@@ -330,11 +330,18 @@ unsafe extern "C" fn has_read_media_images_permission(
 }
 
 unsafe extern "C" fn get_file_data_bytes(
-    _env: *mut JNIEnv,
+    env: *mut JNIEnv,
     _self: jobject,
     _path: jstring,
-) -> jlong {
-    0
+) -> jbyteArray {
+    let iface = get_iface(env);
+    if iface.is_null() {
+        return std::ptr::null_mut();
+    }
+    match unsafe { (*iface).NewByteArray } {
+        Some(f) => unsafe { f(env, 0) },
+        None => std::ptr::null_mut(),
+    }
 }
 
 // ========== Global-state methods ==========
@@ -363,8 +370,24 @@ unsafe extern "C" fn get_internal_storage_path(env: *mut JNIEnv, self_: jobject)
 }
 
 unsafe extern "C" fn get_legacy_external_storage_path(env: *mut JNIEnv, _self: jobject, _game_folder: jstring) -> jstring {
-    get_external_storage_path(env, _self)
+    // Match C++ MainActivity::getLegacyExternalStoragePath(): empty string.
+    // Returning a real path changes the game's legacy external storage root.
+    new_jstring(env, "")
 }
+
+unsafe extern "C" fn get_legacy_device_id(env: *mut JNIEnv, _self: jobject) -> jstring {
+    new_jstring(env, "c91a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8")
+}
+
+unsafe extern "C" fn get_platform_string_var(env: *mut JNIEnv, _self: jobject, _var: jint) -> jstring {
+    new_jstring(env, "")
+}
+
+unsafe extern "C" fn get_secure_storage_key(env: *mut JNIEnv, _self: jobject, _key: jstring) -> jstring {
+    new_jstring(env, "")
+}
+
+unsafe extern "C" fn set_secure_storage_key(_env: *mut JNIEnv, _self: jobject, _key: jstring, _value: jstring) {}
 
 unsafe extern "C" fn get_locale(env: *mut JNIEnv, _self: jobject) -> jstring {
     let iface = get_iface(env);
@@ -451,18 +474,10 @@ unsafe extern "C" fn get_key_from_key_code(
 
 // ========== Heavy methods ==========
 
-unsafe extern "C" fn create_uuid(env: *mut JNIEnv, _self: jobject) -> jobject {
-    let iface = get_iface(env);
-    if iface.is_null() { return std::ptr::null_mut(); }
-    let find_class = match (*iface).FindClass { Some(f) => f, None => return std::ptr::null_mut() };
-    let get_static_mid = match (*iface).GetStaticMethodID { Some(f) => f, None => return std::ptr::null_mut() };
-    let call_static = match (*iface).CallStaticObjectMethod { Some(f) => f, None => return std::ptr::null_mut() };
-
-    let uuid_cls = find_class(env, b"java/util/UUID\0".as_ptr() as *const c_char);
-    if uuid_cls.is_null() { return std::ptr::null_mut(); }
-    let mid = get_static_mid(env, uuid_cls, b"randomUUID\0".as_ptr() as *const c_char, b"()Ljava/util/UUID;\0".as_ptr() as *const c_char);
-    if mid.is_null() { return std::ptr::null_mut(); }
-    call_static(env, uuid_cls, mid)
+unsafe extern "C" fn create_uuid(env: *mut JNIEnv, _self: jobject) -> jstring {
+    // DEX declares MainActivity.createUUID()Ljava/lang/String; (C++ returns
+    // UUID::randomUUID()->toString()).
+    new_jstring(env, &crate::jni_support::uuid_random_string())
 }
 
 unsafe extern "C" fn lock_cursor(_env: *mut JNIEnv, _self: jobject) {
@@ -671,8 +686,8 @@ unsafe extern "C" fn run_native_callback_on_ui_thread(env: *mut JNIEnv, self_: j
 
 unsafe extern "C" fn request_integrity_token(env: *mut JNIEnv, self_: jobject, _str: jstring) {
     // Call nativeSetIntegrityToken with a fake UUID token (matching C++ behavior)
-    let uuid = create_uuid(env, self_);
-    if uuid.is_null() { return; }
+    let uuid_str = create_uuid(env, self_);
+    if uuid_str.is_null() { return; }
     let iface = get_iface(env);
     if iface.is_null() { return; }
     let get_class = match (*iface).GetObjectClass { Some(f) => f, None => return };
@@ -683,15 +698,8 @@ unsafe extern "C" fn request_integrity_token(env: *mut JNIEnv, self_: jobject, _
         b"nativeSetIntegrityToken\0".as_ptr() as *const c_char,
         b"(Ljava/lang/String;)V\0".as_ptr() as *const c_char);
     if mid.is_null() { return; }
-    let uuid_str_mid = get_mid(env, uuid,
-        b"toString\0".as_ptr() as *const c_char,
-        b"()Ljava/lang/String;\0".as_ptr() as *const c_char);
-    if uuid_str_mid.is_null() { return; }
-    let call_obj = match (*iface).CallObjectMethod { Some(f) => f, None => return };
-    let uuid_str = call_obj(env, uuid, uuid_str_mid);
-    if uuid_str.is_null() { return; }
     let call_a = match (*iface).CallVoidMethodA { Some(f) => f, None => return };
-    let mut args = [jvalue { l: uuid_str }];
+    let mut args = [jvalue { l: uuid_str }, jvalue { j: 0 }, jvalue { j: 0 }, jvalue { j: 0 }];
     call_a(env, self_, mid, args.as_mut_ptr());
 }
 
@@ -1059,6 +1067,26 @@ pub fn register(env: *mut JNIEnv) {
             fnPtr: get_locale as *mut std::ffi::c_void,
         },
         JNINativeMethod {
+            name: b"getLegacyDeviceID\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: get_legacy_device_id as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getPlatformStringVar\0".as_ptr() as *const c_char,
+            signature: b"(I)Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: get_platform_string_var as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"getSecureStorageKey\0".as_ptr() as *const c_char,
+            signature: b"(Ljava/lang/String;)Ljava/lang/String;\0".as_ptr() as *const c_char,
+            fnPtr: get_secure_storage_key as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
+            name: b"setSecureStorageKey\0".as_ptr() as *const c_char,
+            signature: b"(Ljava/lang/String;Ljava/lang/String;)V\0".as_ptr() as *const c_char,
+            fnPtr: set_secure_storage_key as *mut std::ffi::c_void,
+        },
+        JNINativeMethod {
             name: b"getHardwareInfo\0".as_ptr() as *const c_char,
             signature: b"()Lcom/mojang/minecraftpe/HardwareInformation;\0".as_ptr() as *const c_char,
             fnPtr: get_hardware_info as *mut std::ffi::c_void,
@@ -1096,7 +1124,7 @@ pub fn register(env: *mut JNIEnv) {
         // Heavy methods
         JNINativeMethod {
             name: b"createUUID\0".as_ptr() as *const c_char,
-            signature: b"()Ljava/util/UUID;\0".as_ptr() as *const c_char,
+            signature: b"()Ljava/lang/String;\0".as_ptr() as *const c_char,
             fnPtr: create_uuid as *mut std::ffi::c_void,
         },
         JNINativeMethod {

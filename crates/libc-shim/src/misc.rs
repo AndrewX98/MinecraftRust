@@ -643,7 +643,7 @@ pub unsafe extern "C" fn __system_property_read_callback(_pi: *const std::ffi::c
 
 // misc forwards
 pub unsafe extern "C" fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32 { libc::waitpid(pid, status, options) }
-pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> i32 { libc::chmod(path, mode as libc::mode_t) }
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> i32 { crate::path_rewrite::with_rewritten_path(path, |p| libc::chmod(p, mode as libc::mode_t)) }
 pub unsafe extern "C" fn fchmod(fd: i32, mode: u32) -> i32 { libc::fchmod(fd, mode as libc::mode_t) }
 pub unsafe extern "C" fn fchmodat(dirfd: i32, path: *const c_char, mode: u32, flags: i32) -> i32 { libc::fchmodat(dirfd, path, mode as libc::mode_t, flags) }
 pub unsafe extern "C" fn umask(mask: u32) -> u32 { libc::umask(mask as libc::mode_t) as u32 }

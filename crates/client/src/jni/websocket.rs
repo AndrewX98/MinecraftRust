@@ -136,16 +136,46 @@ fn call_void_method(env: *mut JNIEnv, obj: jobject, name: &str, sig: &str, args:
     let sig_c = std::ffi::CString::new(sig).unwrap_or_default();
     let mid = unsafe { get_mid(env, cls, name_c.as_ptr(), sig_c.as_ptr()) };
     if !mid.is_null() {
-        unsafe { call(env, obj, mid, args.as_mut_ptr()) };
+        // libjnivm-sys reads up to four jvalues from the array unconditionally;
+        // pad short argument lists so callers never pass an OOB pointer.
+        let mut padded = [jvalue { j: 0 }; 4];
+        for (i, v) in args.iter().take(4).enumerate() {
+            padded[i] = *v;
+        }
+        unsafe { call(env, obj, mid, padded.as_mut_ptr()) };
     }
+}
+
+fn notify_failure(self_ptr: usize, code: i32) {
+    let (vm, env) = unsafe {
+        let vm = jnivm_create_vm();
+        (vm, jnivm_get_env(vm))
+    };
+    if env.is_null() {
+        return;
+    }
+    let mut args = [jvalue { i: code }];
+    call_void_method(env, self_ptr as jobject, "onFailure", "(I)V", &mut args);
+}
+
+fn notify_close(self_ptr: usize, code: i32) {
+    let (vm, env) = unsafe {
+        let vm = jnivm_create_vm();
+        (vm, jnivm_get_env(vm))
+    };
+    if env.is_null() {
+        return;
+    }
+    let mut args = [jvalue { i: code }];
+    call_void_method(env, self_ptr as jobject, "onClose", "(I)V", &mut args);
 }
 
 // com/xbox/httpclient/HttpClientWebSocket constructor
 #[no_mangle]
 pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_init(
-    _env: *mut JNIEnv,
+    env: *mut JNIEnv,
     self_: jobject,
-    _owner: jlong,
+    owner: jlong,
 ) {
     let state = Arc::new(Mutex::new(WebSocketState {
         url: String::new(),
@@ -155,10 +185,35 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_init(
         stream: None,
     }));
 
-    log::info!("WebSocket init owner={:#x}", _owner);
+    log::info!("WebSocket init owner={:#x}", owner);
     let key = self_ as usize;
     if let Ok(mut states) = ws_states().lock() {
         states.insert(key, state);
+    }
+
+    // libHttpClient's native onOpen/onClose/onFailure/onMessage/
+    // onBinaryMessage callbacks read the Java `owner:J` field first and return
+    // immediately when it is 0. Store the handle on the VM object (the Rust
+    // VM's SetLongField/getField side table), mirroring C++'s registered
+    // HttpClientWebSocket::owner field.
+    let iface = get_iface(env);
+    if !iface.is_null() {
+        let get_class = match (*iface).GetObjectClass { Some(f) => f, None => return };
+        let get_fid = match (*iface).GetFieldID { Some(f) => f, None => return };
+        let set_long = match (*iface).SetLongField { Some(f) => f, None => return };
+        let cls = get_class(env, self_);
+        if cls.is_null() {
+            return;
+        }
+        let fid = get_fid(
+            env,
+            cls,
+            b"owner\0".as_ptr() as *const c_char,
+            b"J\0".as_ptr() as *const c_char,
+        );
+        if !fid.is_null() {
+            set_long(env, self_, fid, owner);
+        }
     }
 }
 
@@ -243,11 +298,7 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
                 Ok(r) => r,
                 Err(e) => {
                     log::error!("WebSocket request build error: {:?}", e);
-                    let vm = jnivm_create_vm();
-                    let env = jnivm_get_env(vm);
-                    if env.is_null() { return; }
-                    let mut args: [jvalue; 0] = [];
-                    call_void_method(env, self_ptr as jobject, "onFailure", "()V", &mut args);
+                    notify_failure(self_ptr, 1);
                     return;
                 }
             };
@@ -273,26 +324,19 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
         let (mut ws_stream, _response) = match tungstenite::connect(request) {
             Ok(r) => r,
             Err(tungstenite::Error::Http(resp)) => {
+                let status = resp.status().as_u16() as i32;
                 log::error!(
                     "WebSocket handshake rejected: {} body={:?} resp_headers={:?}",
                     resp.status(),
                     resp.body(),
                     resp.headers()
                 );
-                let vm = jnivm_create_vm();
-                let env = jnivm_get_env(vm);
-                if env.is_null() { return; }
-                let mut args: [jvalue; 0] = [];
-                call_void_method(env, self_ptr as jobject, "onFailure", "()V", &mut args);
+                notify_failure(self_ptr, status);
                 return;
             }
             Err(e) => {
                 log::error!("WebSocket connection error: {}", e);
-                let vm = jnivm_create_vm();
-                let env = jnivm_get_env(vm);
-                if env.is_null() { return; }
-                let mut args: [jvalue; 0] = [];
-                call_void_method(env, self_ptr as jobject, "onFailure", "()V", &mut args);
+                notify_failure(self_ptr, 1);
                 return;
             }
         };
@@ -412,13 +456,6 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
                 }
                 Ok(Message::Close(_)) => {
                     log::info!("WebSocket closed by server");
-                    let vm = jnivm_create_vm();
-                    let env = jnivm_get_env(vm);
-                    if !env.is_null() {
-                        let mut args = [jvalue { i: 0 }];
-                        call_void_method(env, self_ptr as jobject, "onClose",
-                            "(I)V", &mut args);
-                    }
                     break;
                 }
                 Ok(Message::Ping(_)) => {
@@ -452,6 +489,10 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
             }
         }
 
+        // C++ parity: notify onClose on every exit path after a successful
+        // connect (server close, EOF, read error, or disconnect()), so
+        // libHttpClient removes its routed handler and completes the socket.
+        notify_close(self_ptr, 0);
         log::info!("WebSocket disconnected");
     });
 }
@@ -477,7 +518,8 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_addHeader(
     if let Ok(states) = ws_states().lock() {
         if let Some(state) = states.get(&key) {
             if let Ok(mut s) = state.lock() {
-                log::info!("WebSocket addHeader {}={}", name_str, &value_str[..value_str.len().min(24)]);
+                let preview: String = value_str.chars().take(24).collect();
+                log::info!("WebSocket addHeader {}={}", name_str, preview);
                 s.headers.push((name_str, value_str));
             }
         }
@@ -588,6 +630,18 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_disconnect
     }
 }
 
+// com/xbox/httpclient/HttpClientWebSocket.setPingInterval(J)V
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_setPingInterval(
+    _env: *mut JNIEnv,
+    _self_: jobject,
+    interval: jlong,
+) {
+    // The DEX declares this method; both C++ FakeJni and our VM treat it as a
+    // no-op (tungstenite handles protocol ping/pong on read).
+    log::debug!("WebSocket setPingInterval {}", interval);
+}
+
 // Register native methods with libjnivm-sys
 pub fn register(env: *mut JNIEnv) {
     let methods = [
@@ -625,6 +679,11 @@ pub fn register(env: *mut JNIEnv) {
             name: b"disconnect\0".as_ptr() as *const c_char,
             signature: b"(I)V\0".as_ptr() as *const c_char,
             fnPtr: Java_com_xbox_httpclient_HttpClientWebSocket_disconnect as *mut c_void,
+        },
+        JNINativeMethod {
+            name: b"setPingInterval\0".as_ptr() as *const c_char,
+            signature: b"(J)V\0".as_ptr() as *const c_char,
+            fnPtr: Java_com_xbox_httpclient_HttpClientWebSocket_setPingInterval as *mut c_void,
         },
     ];
 
@@ -802,6 +861,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn websocket_owner_field_is_stored_on_object() {
+        let env = test_env();
+        assert!(!env.is_null());
+        let key = 0x3000usize;
+        let owner = 0x7fa4d4153f88i64;
+        unsafe {
+            Java_com_xbox_httpclient_HttpClientWebSocket_init(env, key as jobject, owner);
+        }
+        let owner_read = unsafe {
+            let iface = *(env as *mut *mut JNINativeInterface);
+            let get_fid = (*iface).GetFieldID.expect("GetFieldID");
+            let get_long = (*iface).GetLongField.expect("GetLongField");
+            let fid = get_fid(
+                env,
+                std::ptr::null_mut(),
+                b"owner\0".as_ptr() as *const c_char,
+                b"J\0".as_ptr() as *const c_char,
+            );
+            assert!(!fid.is_null());
+            get_long(env, key as jobject, fid)
+        };
+        assert_eq!(owner_read, owner, "owner field must be readable by libHttpClient callbacks");
+        // Keep the test state local to this key.
+        let _ = ws_states().lock().unwrap().remove(&key);
     }
 
     #[test]

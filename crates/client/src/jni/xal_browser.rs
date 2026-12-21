@@ -293,8 +293,20 @@ pub fn sanitize_xal_store() {
     // (including `*.bad` renames) during enumeration, so in-place renames
     // would still be parsed.
     let quarantine = data_dir.join("xal-quarantine");
+
     for e in entries {
         if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        // Old sanitizer versions renamed bad entries in-place (`*.bad`).
+        // XAL still opens every file under xal/ during enumeration, so move
+        // those markers out to the sibling quarantine directory.
+        if e.file_name().to_string_lossy().ends_with(".bad") {
+            log::warn!("xal_store: moving legacy .bad marker out of live store ({})", e.path().display());
+            if std::fs::create_dir_all(&quarantine).is_ok() {
+                let dest = quarantine.join(e.file_name());
+                let _ = std::fs::rename(e.path(), dest);
+            }
             continue;
         }
         let content = match std::fs::read_to_string(e.path()) {

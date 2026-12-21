@@ -70,6 +70,34 @@ pub unsafe fn rewrite_path(path: *const c_char) -> *const c_char {
     path
 }
 
+/// Return an owned CString with the rewritten path when a rule matches.
+/// Avoids the per-call leak of `rewrite_path` for wrappers that only need the
+/// path for the duration of a libc call.
+pub unsafe fn rewritten_path(path: *const c_char) -> Option<std::ffi::CString> {
+    if path.is_null() {
+        return None;
+    }
+    let len = libc::strlen(path);
+    let slice = std::slice::from_raw_parts(path as *const u8, len);
+    for (from, to) in get_rules() {
+        if slice.starts_with(from.as_slice()) {
+            let mut new: Vec<u8> = Vec::with_capacity(to.len() + slice.len() - from.len() + 1);
+            new.extend_from_slice(to);
+            new.extend_from_slice(&slice[from.len()..]);
+            return std::ffi::CString::new(new).ok();
+        }
+    }
+    None
+}
+
+/// Run `f` with `path` rewritten according to the configured rules (if any).
+pub unsafe fn with_rewritten_path<T>(path: *const c_char, f: impl FnOnce(*const c_char) -> T) -> T {
+    match rewritten_path(path) {
+        Some(owned) => f(owned.as_ptr()),
+        None => f(path),
+    }
+}
+
 /// C-callable path rewrite — used by C variadic wrappers (variadic.c).
 /// Returns a pointer (possibly leaked) to the rewritten path, or the original.
 #[no_mangle]

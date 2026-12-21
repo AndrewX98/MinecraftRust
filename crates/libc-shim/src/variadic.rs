@@ -13,6 +13,7 @@
 use std::ffi::{c_char, c_int, c_long, c_void, VaList};
 
 use crate::file::BionicFile;
+use crate::errno::{__errno, host_errno_location};
 
 /// glibc `va_list` arrives as a pointer to the `__va_list_tag` array — matches
 /// the `type va_list = *mut c_void` convention used by `crate::stdio`.
@@ -84,6 +85,100 @@ pub unsafe extern "C" fn shim_syscall(number: c_long, mut args: ...) -> c_long {
     let a5 = unsafe { args.next_arg::<c_long>() };
     let a6 = unsafe { args.next_arg::<c_long>() };
     libc::syscall(number as _, a1, a2, a3, a4, a5, a6) as c_long
+}
+
+unsafe fn update_errno(ret: c_int) -> c_int {
+    if ret < 0 {
+        *__errno() = *host_errno_location();
+    }
+    ret
+}
+
+pub unsafe extern "C" fn shim_open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
+    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 {
+        args.next_arg::<c_int>() as libc::c_uint
+    } else {
+        0
+    };
+    let ret = crate::path_rewrite::with_rewritten_path(path, |p| {
+        libc::open(p, hflags, mode)
+    });
+    update_errno(ret)
+}
+
+pub unsafe extern "C" fn shim_open64(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
+    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 {
+        args.next_arg::<c_int>() as libc::c_uint
+    } else {
+        0
+    };
+    let ret = crate::path_rewrite::with_rewritten_path(path, |p| {
+        #[cfg(not(target_os = "macos"))]
+        {
+            libc::open64(p, hflags, mode)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::open(p, hflags, mode)
+        }
+    });
+    update_errno(ret)
+}
+
+pub unsafe extern "C" fn shim_openat(dirfd: c_int, path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
+    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 {
+        args.next_arg::<c_int>() as libc::c_uint
+    } else {
+        0
+    };
+    let ret = crate::path_rewrite::with_rewritten_path(path, |p| {
+        libc::openat(dirfd, p, hflags, mode)
+    });
+    update_errno(ret)
+}
+
+pub unsafe extern "C" fn shim_ioctl(fd: c_int, request: u64, mut args: ...) -> c_int {
+    // The original shim's `ioctl(fd, request)` signature dropped the third
+    // argument, leaving garbage/zeroed calls for FIONBIO and friends.
+    let arg = args.next_arg::<*mut c_void>();
+    let ret = libc::ioctl(fd, request as _, arg);
+    update_errno(ret)
+}
+
+pub unsafe extern "C" fn shim_fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
+    // Commands that take no third argument must not read one from the va_list.
+    let no_arg = matches!(cmd, 1 | 3); // bionic F_GETFD=1, F_GETFL=3
+    let arg: c_long = if no_arg { 0 } else { args.next_arg::<c_long>() };
+    let ret = match cmd {
+        0 => libc::fcntl(fd, libc::F_DUPFD, arg as c_int),
+        1 => libc::fcntl(fd, libc::F_GETFD),
+        2 => libc::fcntl(fd, libc::F_SETFD, arg as c_int),
+        3 => {
+            let r = libc::fcntl(fd, libc::F_GETFL);
+            if r < 0 {
+                r
+            } else {
+                crate::bionic_conv::from_host_file_status_flags(r)
+            }
+        }
+        4 => libc::fcntl(
+            fd,
+            libc::F_SETFL,
+            crate::bionic_conv::to_host_file_status_flags(arg as i32),
+        ),
+        5 | 6 | 7 => libc::fcntl(fd, cmd, arg as *mut c_void),
+        _ => {
+            if cmd == 14 {
+                libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as c_int)
+            } else {
+                libc::fcntl(fd, cmd, arg)
+            }
+        }
+    };
+    update_errno(ret)
 }
 
 pub unsafe extern "C" fn shim_fprintf(fp: *mut BionicFile, fmt: *const c_char, mut args: ...) -> c_int {

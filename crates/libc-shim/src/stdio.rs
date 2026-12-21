@@ -31,7 +31,7 @@ extern "C" {
     fn libc_vprintf(fmt: *const c_char, ap: va_list) -> i32;
 }
 
-pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE { libc::fopen(path, mode) }
+pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE { crate::path_rewrite::with_rewritten_path(path, |p| libc::fopen(p, mode)) }
 pub unsafe extern "C" fn fclose(stream: *mut libc::FILE) -> i32 { libc::fclose(stream) }
 pub unsafe extern "C" fn fread(buf: *mut c_void, size: usize, count: usize, stream: *mut libc::FILE) -> usize { libc::fread(buf, size, count, stream) }
 pub unsafe extern "C" fn fwrite(buf: *const c_void, size: usize, count: usize, stream: *mut libc::FILE) -> usize { libc::fwrite(buf, size, count, stream) }
@@ -55,11 +55,13 @@ pub unsafe extern "C" fn fflush_unlocked(stream: *mut libc::FILE) -> i32 {
 pub unsafe extern "C" fn feof(stream: *mut libc::FILE) -> i32 { libc::feof(stream) }
 pub unsafe extern "C" fn ferror(stream: *mut libc::FILE) -> i32 { libc::ferror(stream) }
 pub unsafe extern "C" fn clearerr(stream: *mut libc::FILE) { libc::clearerr(stream); }
-pub unsafe extern "C" fn remove(path: *const c_char) -> i32 { libc::remove(path) }
-pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> i32 { libc::rename(old, new) }
+pub unsafe extern "C" fn remove(path: *const c_char) -> i32 { crate::path_rewrite::with_rewritten_path(path, |p| libc::remove(p)) }
+pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> i32 {
+    crate::path_rewrite::with_rewritten_path(old, |o| crate::path_rewrite::with_rewritten_path(new, |n| libc::rename(o, n)))
+}
 pub unsafe extern "C" fn tmpfile() -> *mut libc::FILE { libc::tmpfile() }
 pub unsafe extern "C" fn fdopen(fd: i32, mode: *const c_char) -> *mut libc::FILE { libc::fdopen(fd, mode) }
-pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut libc::FILE) -> *mut libc::FILE { libc::freopen(path, mode, stream) }
+pub unsafe extern "C" fn freopen(path: *const c_char, mode: *const c_char, stream: *mut libc::FILE) -> *mut libc::FILE { crate::path_rewrite::with_rewritten_path(path, |p| libc::freopen(p, mode, stream)) }
 pub unsafe extern "C" fn fgetc(stream: *mut libc::FILE) -> i32 { libc::fgetc(stream) }
 pub unsafe extern "C" fn fputc(c: i32, stream: *mut libc::FILE) -> i32 { libc::fputc(c, stream) }
 pub unsafe extern "C" fn vfscanf(stream: *mut libc::FILE, fmt: *const c_char, ap: *mut c_void) -> i32 {

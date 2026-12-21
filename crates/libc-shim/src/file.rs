@@ -327,7 +327,7 @@ pub unsafe extern "C" fn fopen(
     path: *const c_char,
     mode: *const c_char,
 ) -> *mut BionicFile {
-    wrap_file(libc::fopen(path, mode))
+    wrap_file(crate::path_rewrite::with_rewritten_path(path, |p| libc::fopen(p, mode)))
 }
 pub unsafe extern "C" fn fdopen(fd: i32, mode: *const c_char) -> *mut BionicFile {
     wrap_file(libc::fdopen(fd, mode))
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn freopen(
     mode: *const c_char,
     stream: *mut BionicFile,
 ) -> *mut BionicFile {
-    wrap_file(libc::freopen(path, mode, (*stream).wrapped))
+    wrap_file(crate::path_rewrite::with_rewritten_path(path, |p| libc::freopen(p, mode, (*stream).wrapped)))
 }
 pub unsafe extern "C" fn freopen64(
     path: *const c_char,

@@ -9,7 +9,30 @@ pub unsafe extern "C" fn bind(sockfd: i32, addr: *const libc::sockaddr, addrlen:
 pub unsafe extern "C" fn connect(sockfd: i32, addr: *const libc::sockaddr, addrlen: u32) -> i32 { libc::connect(sockfd, addr, addrlen) }
 pub unsafe extern "C" fn listen(sockfd: i32, backlog: i32) -> i32 { libc::listen(sockfd, backlog) }
 pub unsafe extern "C" fn accept(sockfd: i32, addr: *mut libc::sockaddr, addrlen: *mut u32) -> i32 { libc::accept(sockfd, addr, addrlen) }
-pub unsafe extern "C" fn accept4(sockfd: i32, addr: *mut libc::sockaddr, addrlen: *mut u32, _flags: i32) -> i32 { libc::accept(sockfd, addr, addrlen) }
+pub unsafe extern "C" fn accept4(sockfd: i32, addr: *mut libc::sockaddr, addrlen: *mut u32, flags: i32) -> i32 {
+    // Bionic SOCK_NONBLOCK/SOCK_CLOEXEC happen to equal Linux values
+    // (0x800 / 0x80000); translate explicitly for portability.
+    let host_flags = (if flags & 0x800 != 0 { libc::SOCK_NONBLOCK } else { 0 })
+        | (if flags & 0x80000 != 0 { libc::SOCK_CLOEXEC } else { 0 });
+    #[cfg(not(target_os = "macos"))]
+    {
+        libc::accept4(sockfd, addr, addrlen, host_flags)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let ret = libc::accept(sockfd, addr, addrlen);
+        if ret >= 0 {
+            if flags & 0x800 != 0 {
+                let fl = libc::fcntl(ret, libc::F_GETFL);
+                if fl >= 0 { let _ = libc::fcntl(ret, libc::F_SETFL, fl | libc::O_NONBLOCK); }
+            }
+            if flags & 0x80000 != 0 {
+                let _ = libc::fcntl(ret, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        ret
+    }
+}
 pub unsafe extern "C" fn send(sockfd: i32, buf: *const std::ffi::c_void, len: usize, flags: i32) -> isize { libc::send(sockfd, buf, len, flags) }
 pub unsafe extern "C" fn recv(sockfd: i32, buf: *mut std::ffi::c_void, len: usize, flags: i32) -> isize { libc::recv(sockfd, buf, len, flags) }
 pub unsafe extern "C" fn sendto(sockfd: i32, buf: *const std::ffi::c_void, len: usize, flags: i32, dest_addr: *const libc::sockaddr, addrlen: u32) -> isize { libc::sendto(sockfd, buf, len, flags, dest_addr, addrlen) }

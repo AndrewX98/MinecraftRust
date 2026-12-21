@@ -190,9 +190,13 @@ fn main() {
         if let Err(e) = std::env::set_current_dir(&data_dir_real) {
             log::warn!("mcpelauncher-client: failed to chdir to data dir: {}", e);
         }
+        let assets_root = format!("{}/assets/", minecraft_dir.trim_end_matches('/'));
         libc_shim::path_rewrite::set_rules(&[
             ("/data/data/com.mojang.minecraftpe".to_string(), data_dir_real.clone()),
             ("/data/data".to_string(), data_dir_real.clone()),
+            // C++ parity: vanilla_music and other relative reads resolve under
+            // the game's assets directory.
+            (".".to_string(), assets_root),
         ]);
         log::info!("mcpelauncher-client: chdir to data dir: {}", data_dir_real);
     }

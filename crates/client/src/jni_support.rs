@@ -295,6 +295,7 @@ pub unsafe extern "C" fn jni_support_register_natives(
             (b"nativeOnPickFileCanceled\0", b"()V\0"),
             (b"nativeInitializeXboxLive\0", b"(JJ)V\0"),
             (b"nativeinitializeLibHttpClient\0", b"(J)J\0"),
+            (b"nativeInitializeLibHttpClient\0", b"(J)J\0"),
             (b"nativeProcessIntentUriQuery\0", b"(Ljava/lang/String;Ljava/lang/String;)V\0"),
             (b"nativeSetIntegrityToken\0", b"(Ljava/lang/String;)V\0"),
             (b"nativeRunNativeCallbackOnUiThread\0", b"(J)V\0"),
@@ -322,7 +323,7 @@ pub unsafe extern "C" fn jni_support_register_natives(
             (b"onBinaryMessage\0", b"(Ljava/nio/ByteBuffer;)V\0"),
             (b"onOpen\0", b"()V\0"),
             (b"onClose\0", b"(I)V\0"),
-            (b"onFailure\0", b"()V\0"),
+            (b"onFailure\0", b"(I)V\0"),
         ]),
         (b"com/microsoft/xal/browser/WebView\0", &[
             (b"urlOperationSucceeded\0", b"(JLjava/lang/String;ZLjava/lang/String;)V\0"),
@@ -1096,6 +1097,11 @@ pub unsafe extern "C" fn jni_support_is_game_activity(s: *mut c_void) -> bool {
 // UUID — java/util/UUID
 // ================================================================
 
+/// Generate a random UUID string (for MainActivity.createUUID and tests).
+pub fn uuid_random_string() -> String {
+    uuid::random_uuid_string()
+}
+
 mod uuid {
     use libjnivm_sys::*;
     use std::ffi::{c_char, c_void, CString};
@@ -1126,7 +1132,7 @@ mod uuid {
         }
     }
 
-    fn gen_uuid(hyphens: bool) -> String {
+    pub fn gen_uuid(hyphens: bool) -> String {
         let mut raw = [0u8; 16];
         RNG.lock().unwrap().fill_bytes(&mut raw);
         raw[6] = (raw[6] & 0x0f) | 0x40;
@@ -1165,6 +1171,10 @@ mod uuid {
         let rc = unsafe { jnivm_register_natives(env, cls, methods.as_ptr(), methods.len() as i32) };
         if rc != 0 { log::error!("uuid: RegisterNatives failed"); }
         else { log::info!("uuid: java/util/UUID registered"); }
+    }
+
+    pub fn random_uuid_string() -> String {
+        gen_uuid(true)
     }
 }
 

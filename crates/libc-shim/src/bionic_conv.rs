@@ -5,6 +5,75 @@
 use std::ffi::{c_char, c_int, c_void};
 use crate::types::*;
 
+// ── file status flags ──
+
+// Bionic file_status_flags values (libc-shim/src/file_misc.h):
+// RDONLY=0, WRONLY=1, RDWR=2, CREAT=0100, EXCL=0200, NOCTTY=0400,
+// TRUNC=01000, APPEND=02000, NONBLOCK=04000, CLOEXEC=02000000.
+pub fn to_host_file_status_flags(flags: i32) -> i32 {
+    const RDONLY: i32 = 0;
+    const WRONLY: i32 = 0o1;
+    const RDWR: i32 = 0o2;
+    const CREAT: i32 = 0o100;
+    const EXCL: i32 = 0o200;
+    const NOCTTY: i32 = 0o400;
+    const TRUNC: i32 = 0o1000;
+    const APPEND: i32 = 0o2000;
+    const NONBLOCK: i32 = 0o4000;
+    const CLOEXEC: i32 = 0o2000000;
+
+    let mut ret = 0i32;
+    match flags & 0o3 {
+        RDONLY => ret |= libc::O_RDONLY,
+        WRONLY => ret |= libc::O_WRONLY,
+        RDWR => ret |= libc::O_RDWR,
+        _ => ret |= libc::O_RDWR,
+    }
+    if flags & CREAT != 0 { ret |= libc::O_CREAT; }
+    if flags & EXCL != 0 { ret |= libc::O_EXCL; }
+    if flags & NOCTTY != 0 { ret |= libc::O_NOCTTY; }
+    if flags & TRUNC != 0 { ret |= libc::O_TRUNC; }
+    if flags & APPEND != 0 { ret |= libc::O_APPEND; }
+    if flags & NONBLOCK != 0 { ret |= libc::O_NONBLOCK; }
+    if flags & CLOEXEC != 0 { ret |= libc::O_CLOEXEC; }
+    // Preserve other bionic bits (O_DIRECTORY/O_NOFOLLOW/...) — these match
+    // Linux x86_64 host values, and C++ also only translates the known set.
+    let known = 0o3 | CREAT | EXCL | NOCTTY | TRUNC | APPEND | NONBLOCK | CLOEXEC;
+    ret |= flags & !known;
+    ret
+}
+
+pub fn from_host_file_status_flags(flags: i32) -> i32 {
+    const RDONLY: i32 = 0;
+    const WRONLY: i32 = 0o1;
+    const RDWR: i32 = 0o2;
+    const CREAT: i32 = 0o100;
+    const EXCL: i32 = 0o200;
+    const NOCTTY: i32 = 0o400;
+    const TRUNC: i32 = 0o1000;
+    const APPEND: i32 = 0o2000;
+    const NONBLOCK: i32 = 0o4000;
+    const CLOEXEC: i32 = 0o2000000;
+
+    let mut ret = 0i32;
+    match flags & libc::O_ACCMODE {
+        libc::O_RDONLY => ret |= RDONLY,
+        libc::O_WRONLY => ret |= WRONLY,
+        libc::O_RDWR => ret |= RDWR,
+        _ => {}
+    }
+    if flags & libc::O_CREAT != 0 { ret |= CREAT; }
+    if flags & libc::O_EXCL != 0 { ret |= EXCL; }
+    if flags & libc::O_NOCTTY != 0 { ret |= NOCTTY; }
+    if flags & libc::O_TRUNC != 0 { ret |= TRUNC; }
+    if flags & libc::O_APPEND != 0 { ret |= APPEND; }
+    if flags & libc::O_NONBLOCK != 0 { ret |= NONBLOCK; }
+    if flags & libc::O_CLOEXEC != 0 { ret |= CLOEXEC; }
+    let known = 0o3 | CREAT | EXCL | NOCTTY | TRUNC | APPEND | NONBLOCK | CLOEXEC;
+    ret |= flags & !known;
+    ret
+}
+
 // ── addrinfo ──
 
 /// Convert bionic ai_flags enum → glibc int flags.
@@ -21,6 +90,19 @@ fn from_host_ai_flags(flags: i32) -> i32 {
     if flags & libc::AI_PASSIVE != 0 { ret |= 1; }
     if flags & libc::AI_CANONNAME != 0 { ret |= 2; }
     if flags & libc::AI_NUMERICHOST != 0 { ret |= 4; }
+    ret
+}
+
+/// Convert bionic nameinfo flags → glibc NI_* flags.
+/// Bionic values differ from glibc: NOFQDN=1, NUMERICHOST=2, NAMEREQD=4,
+/// NUMERICSERV=8, DGRAM=16 (libc-shim/src/network.h).
+fn to_host_nameinfo_flags(flags: i32) -> i32 {
+    let mut ret = 0i32;
+    if flags & 1 != 0 { ret |= libc::NI_NOFQDN; }
+    if flags & 2 != 0 { ret |= libc::NI_NUMERICHOST; }
+    if flags & 4 != 0 { ret |= libc::NI_NAMEREQD; }
+    if flags & 8 != 0 { ret |= libc::NI_NUMERICSERV; }
+    if flags & 16 != 0 { ret |= libc::NI_DGRAM; }
     ret
 }
 
@@ -117,7 +199,9 @@ pub unsafe fn getnameinfo_impl(
     servlen: u32,
     flags: i32,
 ) -> c_int {
-    // sockaddr layout is identical on x86_64 — just cast and forward.
+    // sockaddr layout is identical on x86_64 — map bionic NI_* flag values to
+    // the host's (they differ: e.g. bionic NUMERICHOST=2 vs glibc=1).
     libc::getnameinfo(addr, addrlen as _,
-                      host, hostlen as _, serv, servlen as _, flags)
+                      host, hostlen as _, serv, servlen as _,
+                      to_host_nameinfo_flags(flags))
 }

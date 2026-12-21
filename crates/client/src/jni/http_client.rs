@@ -60,10 +60,10 @@ fn shared_client() -> reqwest::blocking::Client {
 
 // Read the request body set on the HCCallHandle by the game (via
 // HCHttpCallRequestSetRequestBodyBytes) before doRequestAsync was invoked.
-unsafe fn read_call_request_body(call_handle: i64) -> Vec<u8> {
+unsafe fn read_call_request_body(call_handle: i64) -> Result<Vec<u8>, String> {
     let call = call_handle as *mut c_void;
     if call.is_null() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Preferred path: pump the call's request-body read function (covers both
@@ -93,14 +93,23 @@ unsafe fn read_call_request_body(call_handle: i64) -> Vec<u8> {
                     body[offset..].as_mut_ptr(),
                     &mut written,
                 );
-                if hr != 0 || written == 0 {
-                    break;
+                if hr != 0 {
+                    return Err(format!(
+                        "request body read function failed hr={:#x} at offset {} of {}",
+                        hr, offset, body_size
+                    ));
+                }
+                if written == 0 {
+                    return Err(format!(
+                        "request body read returned 0 at offset {} of {}",
+                        offset, body_size
+                    ));
                 }
                 offset += written;
             }
             body.truncate(offset);
             if !body.is_empty() {
-                return body;
+                return Ok(body);
             }
         }
     }
@@ -108,15 +117,15 @@ unsafe fn read_call_request_body(call_handle: i64) -> Vec<u8> {
     // Fallback: direct byte-array read.
     let sym = hc_symbol("HCHttpCallRequestGetRequestBodyBytes");
     if sym.is_null() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let f: HcGetBodyFn = std::mem::transmute(sym);
     let mut bytes: *const u8 = std::ptr::null();
     let mut size: u32 = 0;
     if f(call, &mut bytes, &mut size) != 0 || size == 0 || bytes.is_null() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    std::slice::from_raw_parts(bytes, size as usize).to_vec()
+    Ok(std::slice::from_raw_parts(bytes, size as usize).to_vec())
 }
 
 // Deliver the response body back into the HCCallHandle so the game can read it
@@ -127,30 +136,28 @@ unsafe fn read_call_request_body(call_handle: i64) -> Vec<u8> {
 type HcGetWriteFn = unsafe extern "C" fn(call: *mut c_void, write_function: *mut *mut c_void, context: *mut *mut c_void) -> i32;
 type HcWriteFn = unsafe extern "C" fn(call: *mut c_void, source: *const u8, bytes_available: usize, context: *mut c_void) -> i32;
 
-unsafe fn write_call_response_body(call_handle: i64, body: &[u8]) {
+unsafe fn write_call_response_body(call_handle: i64, body: &[u8]) -> Result<(), String> {
     if body.is_empty() {
-        return;
+        return Ok(());
     }
     let get_sym = hc_symbol("HCHttpCallResponseGetResponseBodyWriteFunction");
     if get_sym.is_null() {
-        log::warn!("HTTP: HCHttpCallResponseGetResponseBodyWriteFunction not resolvable");
-        return;
+        return Err("HCHttpCallResponseGetResponseBodyWriteFunction not resolvable".to_string());
     }
     let get_fn: HcGetWriteFn = std::mem::transmute(get_sym);
     let mut write_fn: *mut c_void = std::ptr::null_mut();
     let mut write_ctx: *mut c_void = std::ptr::null_mut();
     let hr = get_fn(call_handle as *mut c_void, &mut write_fn, &mut write_ctx);
     if hr != 0 || write_fn.is_null() {
-        log::warn!("HTTP: get response write function failed hr={:#x}", hr);
-        return;
+        return Err(format!("get response write function failed hr={:#x}", hr));
     }
     let wf: HcWriteFn = std::mem::transmute(write_fn);
     let hr = wf(call_handle as *mut c_void, body.as_ptr(), body.len(), write_ctx);
     if hr < 0 {
-        log::error!("HTTP: response body write failed hr={:#x} len={}", hr, body.len());
-    } else {
-        log::debug!("HTTP: response body wrote {} bytes hr={:#x}", body.len(), hr);
+        return Err(format!("response body write failed hr={:#x} len={}", hr, body.len()));
     }
+    log::debug!("HTTP: response body wrote {} bytes hr={:#x}", body.len(), hr);
+    Ok(())
 }
 
 // Response state stored per-instance
@@ -172,9 +179,11 @@ struct HttpRequestState {
     url: String,
     method: String,
     headers: Vec<(String, String)>,
+    content_type: String,
     body: Vec<u8>,
     call_handle: i64,
     body_length: usize,
+    request_error: Option<String>,
 }
 
 // Map from jobject to request state
@@ -275,7 +284,13 @@ fn call_void_method(env: *mut JNIEnv, obj: jobject, name: &str, sig: &str, args:
         log::error!("HTTP: GetMethodID returned null for {}{}", name, sig);
     } else {
         log::debug!("HTTP: invoking {} on {:#x}", name, obj as usize);
-        unsafe { call(env, obj, mid, args.as_mut_ptr()) };
+        // libjnivm-sys reads up to four jvalues unconditionally; pad short
+        // argument lists so the VM never reads past the caller's array.
+        let mut padded = [jvalue { j: 0 }; 4];
+        for (i, v) in args.iter().take(4).enumerate() {
+            padded[i] = *v;
+        }
+        unsafe { call(env, obj, mid, padded.as_mut_ptr()) };
         log::debug!("HTTP: returned from {} on {:#x}", name, obj as usize);
     }
 }
@@ -290,9 +305,11 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_init(
         url: String::new(),
         method: String::new(),
         headers: Vec::new(),
+        content_type: String::new(),
         body: Vec::new(),
         call_handle: 0,
         body_length: 0,
+        request_error: None,
     }));
 
     let key = self_ as usize;
@@ -405,6 +422,11 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_setHttpMetho
         Some(s) => s,
         None => return,
     };
+    let content_type_str = if _content_type.is_null() {
+        String::new()
+    } else {
+        get_jstring_content(env, _content_type).unwrap_or_default()
+    };
 
     let key = self_ as usize;
     if let Ok(states) = request_states().lock() {
@@ -415,11 +437,15 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_setHttpMetho
                 }
                 s.call_handle = call_handle;
                 s.body_length = body_length.max(0) as usize;
+                if !content_type_str.is_empty() {
+                    s.content_type = content_type_str;
+                }
                 log::debug!(
-                    "http: setHttpMethodAndBody method={} call={:#x} body_len={}",
+                    "http: setHttpMethodAndBody method={} call={:#x} body_len={} content_type={}",
                     s.method,
                     call_handle,
-                    s.body_length
+                    s.body_length,
+                    s.content_type
                 );
             }
         }
@@ -497,17 +523,36 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_doRequestAsy
         }
     };
     let body = if prefetch_body > 0 {
-        let b = unsafe { read_call_request_body(call_handle) };
-        log::debug!(
-            "http: doRequestAsync {} call={:#x} prefetch_body={} read_body_len={}",
-            {
-                if let Ok(s) = state.lock() { s.method.clone() } else { String::new() }
-            },
-            call_handle,
-            prefetch_body,
-            b.len()
-        );
-        b
+        match unsafe { read_call_request_body(call_handle) } {
+            Ok(b) => {
+                log::debug!(
+                    "http: doRequestAsync {} call={:#x} prefetch_body={} read_body_len={}",
+                    {
+                        if let Ok(s) = state.lock() { s.method.clone() } else { String::new() }
+                    },
+                    call_handle,
+                    prefetch_body,
+                    b.len()
+                );
+                if b.len() < prefetch_body {
+                    if let Ok(mut s) = state.lock() {
+                        s.request_error = Some(format!(
+                            "request body truncated: got {} of {} bytes",
+                            b.len(),
+                            prefetch_body
+                        ));
+                    }
+                }
+                b
+            }
+            Err(e) => {
+                log::error!("http: request body read failed: {}", e);
+                if let Ok(mut s) = state.lock() {
+                    s.request_error = Some(e);
+                }
+                Vec::new()
+            }
+        }
     } else {
         Vec::new()
     };
@@ -529,72 +574,90 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientRequest_doRequestAsy
 
     std::thread::spawn(move || {
         log::info!("http: worker start self={:#x}", self_ptr);
-        let client = shared_client();
 
-        let (url, method, headers, body) = {
-            match thread_state.lock() {
-                Ok(s) => (
-                    s.url.clone(),
-                    s.method.clone(),
-                    s.headers.clone(),
-                    s.body.clone(),
-                ),
-                Err(_) => return,
-            }
-        };
-
-        let method_string = method.to_uppercase();
-                let method = match method_string.as_str() {
-                    "GET" => reqwest::Method::GET,
-                    "POST" => reqwest::Method::POST,
-                    "PUT" => reqwest::Method::PUT,
-                    "HEAD" => reqwest::Method::HEAD,
-                    "DELETE" => reqwest::Method::DELETE,
-                    "PATCH" => reqwest::Method::PATCH,
-                    _ => reqwest::Method::GET,
-                };
-                let needs_zero_length = body.is_empty()
-                && matches!(method, reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH);
-
-let mut req = client.request(method, &url);
-        if needs_zero_length {
-            req = req.header("Content-Length", "0");
-        }
-        for (name, value) in &headers {
-            req = req.header(name.as_str(), value.as_str());
-        }
-        if !body.is_empty() {
-            req = req.body(body.clone());
-        }
-
-            // Phase 2 diag: dump bodies for the auth endpoints
-            if url.contains("device.auth.xboxlive.com")
-                || url.contains("user.auth.xboxlive.com")
-                || url.contains("title.auth.xboxlive.com")
-                || url.contains("xsts.auth")
-            {
-                log::warn!(
-                    "HTTP-AUTH >>> {} {} headers={:?} body={}",
-                    method_string,
-                    url,
-                    headers
-                        .iter()
-                        .filter(|(k, _)| k.to_lowercase() != "user-agent")
-                        .collect::<Vec<_>>(),
-                    String::from_utf8_lossy(&body)
-                );
-            }
-
-                let before = std::time::Instant::now();
-                let result = req.send();
-
-        // Get JNI env for this thread
+        // Get JNI env for this thread before doing any failure reporting.
         let vm = jnivm_create_vm();
         let env = jnivm_get_env(vm);
         if env.is_null() {
             log::error!("HTTP: failed to get JNI env in background thread");
             return;
         }
+
+        let (url, method, headers, content_type, body, request_error) = {
+            match thread_state.lock() {
+                Ok(s) => (
+                    s.url.clone(),
+                    s.method.clone(),
+                    s.headers.clone(),
+                    s.content_type.clone(),
+                    s.body.clone(),
+                    s.request_error.clone(),
+                ),
+                Err(_) => return,
+            }
+        };
+
+        if let Some(err) = request_error {
+            log::error!("HTTP request failed before send: {} {}: {}", method, url, err);
+            call_request_failed_direct(env, source_call, &err);
+            return;
+        }
+
+        let method_string = if method.trim().is_empty() {
+            "GET".to_string()
+        } else {
+            method.to_uppercase()
+        };
+        let method = match reqwest::Method::from_bytes(method_string.as_bytes()) {
+            Ok(m) => m,
+            Err(_) => {
+                let msg = format!("invalid HTTP method: {}", method_string);
+                log::error!("{}", msg);
+                call_request_failed_direct(env, source_call, &msg);
+                return;
+            }
+        };
+        let client = shared_client();
+        let needs_zero_length = body.is_empty()
+            && matches!(method.as_str(), "POST" | "PUT" | "PATCH");
+
+        let mut req = client.request(method, &url);
+        if needs_zero_length {
+            req = req.header("Content-Length", "0");
+        }
+        let has_content_type = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        for (name, value) in &headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        if !has_content_type && !content_type.is_empty() {
+            req = req.header("Content-Type", content_type.as_str());
+        }
+        if !body.is_empty() {
+            req = req.body(body.clone());
+        }
+
+        // Phase 2 diag: dump bodies for the auth endpoints
+        if url.contains("device.auth.xboxlive.com")
+            || url.contains("user.auth.xboxlive.com")
+            || url.contains("title.auth.xboxlive.com")
+            || url.contains("xsts.auth")
+        {
+            log::warn!(
+                "HTTP-AUTH >>> {} {} headers={:?} body={}",
+                method_string,
+                url,
+                headers
+                    .iter()
+                    .filter(|(k, _)| k.to_lowercase() != "user-agent")
+                    .collect::<Vec<_>>(),
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        let before = std::time::Instant::now();
+        let result = req.send();
 
         match result {
             Ok(response) => {
@@ -604,7 +667,18 @@ let mut req = client.request(method, &url);
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                     .collect();
-                let resp_body = response.bytes().unwrap_or_default().to_vec();
+                // C++ parity: a mid-stream body read/decompress error aborts
+                // the request and reports OnRequestFailed; do not turn it into
+                // a successful 200 with an empty body.
+                let resp_body = match response.bytes() {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        let msg = format!("response body read failed: {}", e);
+                        log::error!("HTTP request failed: {} {}: {}", method_string, url, msg);
+                        call_request_failed_direct(env, source_call, &msg);
+                        return;
+                    }
+                };
                 if url.contains("gatherings-secondary") && url.contains("discovery/blob") {
                     let _ = std::fs::write("/tmp/opencode/gatherings_blob.json", &resp_body);
                 }
@@ -622,37 +696,28 @@ let mut req = client.request(method, &url);
                 // C++ parity: on the streaming path (the only setter the game
                 // uses) libHttpClient streams response bytes into the native
                 // HCCallHandle during download and the Java body stays empty —
-                // the game reads the native buffer, never the Java object
-                // (verified: full chain with empty Java bodies, zero [B reads).
-                // Keep the Java object; the void-pull getter is a no-op on
-                // empty state (write_call_response_body returns early).
-                write_call_response_body(call_handle, &resp_body);
+                // the game reads the native buffer, never the Java object.
+                if let Err(err) = write_call_response_body(call_handle, &resp_body) {
+                    log::error!("HTTP request failed: {} {}: {}", method_string, url, err);
+                    call_request_failed_direct(env, source_call, &err);
+                    return;
+                }
                 let resp_obj = create_response_object(env, status, resp_headers, Vec::new(), call_handle);
                 if resp_obj.is_null() {
-                    log::error!("HTTP: failed to create HttpClientResponse object for {} {}", method_string, url);
+                    let msg = format!("failed to create HttpClientResponse for {} {}", method_string, url);
+                    log::error!("HTTP: {}", msg);
+                    call_request_failed_direct(env, source_call, &msg);
                     return;
                 }
 
                 let mut args = [
                     jvalue { j: source_call },
                     jvalue { l: resp_obj },
+                    jvalue { j: 0 },
+                    jvalue { j: 0 },
                 ];
                 call_void_method(env, self_ptr as jobject, "OnRequestCompleted",
                     "(JLcom/xbox/httpclient/HttpClientResponse;)V", &mut args);
-                {
-                    let size_sym = hc_symbol("HCHttpCallResponseGetResponseBodyBytesSize");
-                    if !size_sym.is_null() {
-                        let f: unsafe extern "C" fn(*mut c_void, *mut usize) -> i32 = std::mem::transmute(size_sym);
-                        let mut sz = 0usize;
-                        let hr = f(call_handle as *mut c_void, &mut sz);
-                        if hr != 0 || sz != resp_body_len {
-                            log::error!(
-                                "HTTP: body check failed {} hr={:#x} size={} expected={}",
-                                url, hr, sz, resp_body_len
-                            );
-                        }
-                    }
-                }
                 log::info!("HTTP request: {} {} -> {} ({}ms, body_len={})", method_string, url, status, before.elapsed().as_millis(), resp_body_len);
             }
             Err(e) => {
@@ -846,7 +911,9 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientResponse_getResponse
     } else {
         return;
     };
-    write_call_response_body(call_handle, &body);
+    if let Err(err) = write_call_response_body(call_handle, &body) {
+        log::error!("HTTP: response body write failed: {}", err);
+    }
 }
 
 // Clean up response state when object is destroyed
