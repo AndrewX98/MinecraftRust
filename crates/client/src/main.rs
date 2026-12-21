@@ -191,13 +191,58 @@ fn main() {
             log::warn!("mcpelauncher-client: failed to chdir to data dir: {}", e);
         }
         let assets_root = format!("{}/assets/", minecraft_dir.trim_end_matches('/'));
-        libc_shim::path_rewrite::set_rules(&[
+        let mut rules: Vec<(String, String)> = Vec::new();
+        // macOS has no Linux /sys or /proc. XNNPACK/cpuinfo aborts if it
+        // cannot parse the CPU lists (and V8/XNNPACK read cpuinfo features),
+        // so expose a tiny synthetic tree rooted in the data dir.
+        #[cfg(target_os = "macos")]
+        {
+            let root = std::path::Path::new(&data_dir_real).join(".macos-sysfs");
+            let cpu_root = root.join("sys/devices/system/cpu");
+            let files: &[(&str, &str)] = &[
+                ("possible", "0\n"),
+                ("present", "0\n"),
+                ("kernel_max", "0\n"),
+                ("cpu0/topology/core_id", "0\n"),
+                ("cpu0/topology/physical_package_id", "0\n"),
+                ("cpu0/topology/core_siblings_list", "0\n"),
+                ("cpu0/topology/thread_siblings_list", "0\n"),
+                ("cpu0/cpufreq/cpuinfo_max_freq", "2400000\n"),
+                ("cpu0/cpufreq/cpuinfo_min_freq", "600000\n"),
+                ("cpu0/tsc_freq_khz", "2400000\n"),
+            ];
+            for (rel, content) in files {
+                let p = cpu_root.join(rel);
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&p, content);
+            }
+            let cpuinfo = root.join("proc/cpuinfo");
+            if let Some(parent) = cpuinfo.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                &cpuinfo,
+                "processor\t: 0\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd\nCPU implementer\t: 0x61\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0x023\nCPU revision\t: 0\n",
+            );
+            rules.push((
+                "/sys/devices/system/cpu/".to_string(),
+                format!("{}/", cpu_root.display()),
+            ));
+            rules.push((
+                "/proc/cpuinfo".to_string(),
+                cpuinfo.display().to_string(),
+            ));
+        }
+        rules.extend([
             ("/data/data/com.mojang.minecraftpe".to_string(), data_dir_real.clone()),
             ("/data/data".to_string(), data_dir_real.clone()),
             // C++ parity: vanilla_music and other relative reads resolve under
             // the game's assets directory.
             (".".to_string(), assets_root),
         ]);
+        libc_shim::path_rewrite::set_rules(&rules);
         log::info!("mcpelauncher-client: chdir to data dir: {}", data_dir_real);
     }
 
