@@ -195,7 +195,7 @@ jobs:
           fi
           if [ -f "$RUNNER_TEMP/game-sample.txt" ]; then
             echo "=== SAMPLE ==="
-            head -120 "$RUNNER_TEMP/game-sample.txt"
+            head -800 "$RUNNER_TEMP/game-sample.txt"
           fi
           ls -la "$RUNNER_TEMP"/game*.png
 
