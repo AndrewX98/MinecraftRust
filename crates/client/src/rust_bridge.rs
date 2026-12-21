@@ -1785,14 +1785,42 @@ pub unsafe extern "C" fn env_path_util_find_in_path(
 #[no_mangle]
 pub unsafe extern "C" fn arrays_copy_of_range_rust(
     data: *const c_void,
+    source_len: i32,
     offset: i32,
     len: i32,
     out_len: *mut i32,
 ) -> *mut u8 {
-    let ptr = (data as *const u8).add(offset as usize);
-    let slice = std::slice::from_raw_parts(ptr, len as usize);
-    let result = slice.to_vec().into_boxed_slice();
-    *out_len = result.len() as i32;
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if source_len < 0 || offset < 0 || len < 0 {
+        return std::ptr::null_mut();
+    }
+    let source_len = source_len as usize;
+    let offset = offset as usize;
+    let len = len as usize;
+    if offset.checked_add(len).is_none() {
+        return std::ptr::null_mut();
+    }
+    // Never form a pointer past the allocation, even when `offset >= source_len`
+    // (guard-page tests pass pointers whose next page is PROT_NONE).
+    let copy_len = if offset < source_len {
+        len.min(source_len - offset)
+    } else {
+        0
+    };
+    if copy_len > 0 && data.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut result = vec![0u8; len];
+    if copy_len > 0 {
+        let ptr = (data as *const u8).add(offset);
+        std::ptr::copy_nonoverlapping(ptr, result.as_mut_ptr(), copy_len);
+    }
+    let result = result.into_boxed_slice();
+    if !out_len.is_null() {
+        *out_len = result.len() as i32;
+    }
     Box::into_raw(result) as *mut u8
 }
 

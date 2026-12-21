@@ -32,18 +32,18 @@ extern "C" {
     #[link_name = "mbsrtowcs"]
     fn libc_mbsrtowcs(dst: *mut i32, src: *mut *const c_char, len: usize, ps: *mut std::ffi::c_void) -> usize;
     #[link_name = "_setjmp"]
-    fn libc_setjmp(env: *mut crate::jmp_buf) -> i32;
+    fn libc_setjmp(env: *mut HostJmpBuf) -> i32;
     #[link_name = "longjmp"]
-    fn libc_longjmp(env: *mut crate::jmp_buf, val: i32);
+    fn libc_longjmp(env: *mut HostJmpBuf, val: i32) -> !;
     #[cfg(not(target_os = "macos"))]
     #[link_name = "__sigsetjmp"]
-    fn libc_sigsetjmp(env: *mut crate::sigjmp_buf, savesigs: i32) -> i32;
+    fn libc_sigsetjmp(env: *mut HostJmpBuf, savesigs: i32) -> i32;
     // macOS exports no __sigsetjmp; plain setjmp is the closest match
     #[cfg(target_os = "macos")]
     #[link_name = "setjmp"]
-    fn libc_sigsetjmp(env: *mut crate::sigjmp_buf, savesigs: i32) -> i32;
+    fn libc_sigsetjmp(env: *mut HostJmpBuf, savesigs: i32) -> i32;
     #[link_name = "siglongjmp"]
-    fn libc_siglongjmp(env: *mut crate::sigjmp_buf, val: i32);
+    fn libc_siglongjmp(env: *mut HostJmpBuf, val: i32) -> !;
     #[link_name = "__cxa_atexit"]
     fn glibc___cxa_atexit(func: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>, arg: *mut std::ffi::c_void, dso: *mut std::ffi::c_void) -> i32;
     #[link_name = "__cxa_finalize"]
@@ -75,11 +75,196 @@ pub unsafe extern "C" fn wcstombs(dst: *mut c_char, src: *const u32, len: usize)
 pub unsafe extern "C" fn wcsrtombs(dst: *mut c_char, src: *mut *const u32, len: usize, ps: *mut std::ffi::c_void) -> usize { libc_wcsrtombs(dst, src as *mut *const i32, len, ps) }
 pub unsafe extern "C" fn mbsrtowcs(dst: *mut u32, src: *mut *const c_char, len: usize, ps: *mut std::ffi::c_void) -> usize { libc_mbsrtowcs(dst as *mut i32, src, len, ps) }
 
-// setjmp
-pub unsafe extern "C" fn setjmp(env: *mut crate::jmp_buf) -> i32 { libc_setjmp(env) }
-pub unsafe extern "C" fn longjmp(env: *mut crate::jmp_buf, val: i32) { libc_longjmp(env, val) }
-pub unsafe extern "C" fn sigsetjmp(env: *mut crate::sigjmp_buf, savesigs: i32) -> i32 { libc_sigsetjmp(env, savesigs) }
-pub unsafe extern "C" fn siglongjmp(env: *mut crate::sigjmp_buf, val: i32) { libc_siglongjmp(env, val) }
+// setjmp / sigsetjmp
+//
+// Bionic x86_64 jmp_buf (88 bytes) and sigjmp_buf (96 bytes) are smaller than
+// glibc's struct __jmp_buf_tag (200 bytes). Back each caller env with a
+// host-sized buffer from a side table keyed by the caller pointer. On Linux
+// x86_64 the exported shims tail-jump into the host setjmp/longjmp so the saved
+// context belongs to the original caller (a Rust wrapper frame would be stale
+// by the time longjmp runs).
+#[repr(C, align(16))]
+struct HostJmpBuf([u8; 256]);
+
+static JMP_BUFS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, Box<HostJmpBuf>>>,
+> = std::sync::OnceLock::new();
+
+fn jmp_bufs() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Box<HostJmpBuf>>> {
+    JMP_BUFS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[inline(never)]
+unsafe extern "C" fn host_jmp_buf_for(env: *mut u8) -> *mut HostJmpBuf {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut map = match jmp_bufs().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let entry = map
+        .entry(env as usize)
+        .or_insert_with(|| Box::new(HostJmpBuf([0u8; 256])));
+    &mut **entry as *mut HostJmpBuf
+}
+
+#[inline(never)]
+unsafe extern "C" fn host_jmp_buf_lookup(env: *mut u8) -> *mut HostJmpBuf {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let map = match jmp_bufs().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match map.get(&(env as usize)) {
+        Some(entry) => &**entry as *const HostJmpBuf as *mut HostJmpBuf,
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn setjmp(_env: *mut crate::jmp_buf) -> i32 {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov [rsp], esi",
+        "call {helper}",
+        "mov esi, [rsp]",
+        "add rsp, 24",
+        "mov rdi, rax",
+        "jmp {target}",
+        helper = sym host_jmp_buf_for,
+        target = sym libc_setjmp,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn _setjmp(_env: *mut crate::jmp_buf) -> i32 {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov [rsp], esi",
+        "call {helper}",
+        "mov esi, [rsp]",
+        "add rsp, 24",
+        "mov rdi, rax",
+        "jmp {target}",
+        helper = sym host_jmp_buf_for,
+        target = sym libc_setjmp,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn longjmp(_env: *mut crate::jmp_buf, _val: i32) {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov [rsp], esi",
+        "call {helper}",
+        "mov esi, [rsp]",
+        "add rsp, 24",
+        "test rax, rax",
+        "jz 2f",
+        "mov rdi, rax",
+        "jmp {target}",
+        "2:",
+        "ret",
+        helper = sym host_jmp_buf_lookup,
+        target = sym libc_longjmp,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn _longjmp(_env: *mut crate::jmp_buf, _val: i32) {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov [rsp], esi",
+        "call {helper}",
+        "mov esi, [rsp]",
+        "add rsp, 24",
+        "test rax, rax",
+        "jz 2f",
+        "mov rdi, rax",
+        "jmp {target}",
+        "2:",
+        "ret",
+        helper = sym host_jmp_buf_lookup,
+        target = sym libc_longjmp,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn sigsetjmp(_env: *mut crate::sigjmp_buf, _savesigs: i32) -> i32 {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov [rsp], esi",
+        "call {helper}",
+        "mov esi, [rsp]",
+        "add rsp, 24",
+        "mov rdi, rax",
+        "jmp {target}",
+        helper = sym host_jmp_buf_for,
+        target = sym libc_sigsetjmp,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn siglongjmp(_env: *mut crate::sigjmp_buf, _val: i32) {
+    core::arch::naked_asm!(
+        "sub rsp, 24",
+        "mov [rsp], esi",
+        "call {helper}",
+        "mov esi, [rsp]",
+        "add rsp, 24",
+        "test rax, rax",
+        "jz 2f",
+        "mov rdi, rax",
+        "jmp {target}",
+        "2:",
+        "ret",
+        helper = sym host_jmp_buf_lookup,
+        target = sym libc_siglongjmp,
+    );
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+pub unsafe extern "C" fn setjmp(env: *mut crate::jmp_buf) -> i32 {
+    libc_setjmp(host_jmp_buf_for(env as *mut u8))
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+pub unsafe extern "C" fn _setjmp(env: *mut crate::jmp_buf) -> i32 {
+    libc_setjmp(host_jmp_buf_for(env as *mut u8))
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+pub unsafe extern "C" fn longjmp(env: *mut crate::jmp_buf, val: i32) {
+    let host = host_jmp_buf_lookup(env as *mut u8);
+    if !host.is_null() {
+        libc_longjmp(host, val);
+    }
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+pub unsafe extern "C" fn _longjmp(env: *mut crate::jmp_buf, val: i32) {
+    let host = host_jmp_buf_lookup(env as *mut u8);
+    if !host.is_null() {
+        libc_longjmp(host, val);
+    }
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+pub unsafe extern "C" fn sigsetjmp(env: *mut crate::sigjmp_buf, savesigs: i32) -> i32 {
+    libc_sigsetjmp(host_jmp_buf_for(env as *mut u8), savesigs)
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+pub unsafe extern "C" fn siglongjmp(env: *mut crate::sigjmp_buf, val: i32) {
+    let host = host_jmp_buf_lookup(env as *mut u8);
+    if !host.is_null() {
+        libc_siglongjmp(host, val);
+    }
+}
 
 // cxa
 #[allow(unused_variables)]
@@ -223,30 +408,184 @@ pub unsafe extern "C" fn eventfd(_initval: u32, _flags: i32) -> i32 {
 }
 
 // semaphore
-pub unsafe extern "C" fn sem_init(sem: *mut libc::sem_t, pshared: i32, value: u32) -> i32 { libc::sem_init(sem, pshared, value) }
-pub unsafe extern "C" fn sem_destroy(sem: *mut libc::sem_t) -> i32 { libc::sem_destroy(sem) }
-pub unsafe extern "C" fn sem_wait(sem: *mut libc::sem_t) -> i32 { libc::sem_wait(sem) }
-#[cfg(not(target_os = "macos"))]
-pub unsafe extern "C" fn sem_timedwait(sem: *mut libc::sem_t, abs_timeout: *const libc::timespec) -> i32 { libc::sem_timedwait(sem, abs_timeout) }
-#[cfg(target_os = "macos")]
-pub unsafe extern "C" fn sem_timedwait(sem: *mut libc::sem_t, abs_timeout: *const libc::timespec) -> i32 {
-    let mut now: libc::timespec = std::mem::zeroed();
-    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) != 0 { return -1; }
-    let deadline_ns = (*abs_timeout).tv_sec as i128 * 1_000_000_000 + (*abs_timeout).tv_nsec as i128;
-    let now_ns = now.tv_sec as i128 * 1_000_000_000 + now.tv_nsec as i128;
+//
+// Bionic LP64 sem_t is 16 bytes (`unsigned count; int __reserved[3];`), while
+// glibc's sem_t is 32 bytes. Keep the caller's 16-byte object untouched apart
+// from a pointer + magic tag, and back every operation with a heap-allocated
+// host sem_t so glibc never writes past the caller's object.
+const BIONIC_SEM_MAGIC: u32 = 0x5345_4D31;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BionicSemHeader {
+    host: *mut libc::sem_t,
+    magic: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BionicSemHeader>() == 16);
+
+fn sem_set_errno(e: i32) {
+    unsafe { *crate::errno::host_errno_location() = e; }
+}
+
+unsafe fn sem_backing(sem: *mut libc::sem_t) -> Option<*mut libc::sem_t> {
+    if sem.is_null() {
+        return None;
+    }
+    let hdr = std::ptr::read_unaligned(sem as *const BionicSemHeader);
+    if hdr.magic == BIONIC_SEM_MAGIC && !hdr.host.is_null() {
+        Some(hdr.host)
+    } else {
+        None
+    }
+}
+
+unsafe fn sem_trywait_until(
+    host: *mut libc::sem_t,
+    clockid: i32,
+    abs_timeout: *const libc::timespec,
+) -> i32 {
+    if abs_timeout.is_null() {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    }
+    let deadline_nsec = (*abs_timeout).tv_nsec as i128;
+    if deadline_nsec < 0 || deadline_nsec >= 1_000_000_000 {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    }
+    let deadline_ns = (*abs_timeout).tv_sec as i128 * 1_000_000_000 + deadline_nsec;
     loop {
-        if libc::sem_trywait(sem) == 0 { return 0; }
-        if *crate::errno::host_errno_location() != libc::EAGAIN { return -1; }
+        if libc::sem_trywait(host) == 0 {
+            return 0;
+        }
+        if *crate::errno::host_errno_location() != libc::EAGAIN {
+            return -1;
+        }
         let mut cur: libc::timespec = std::mem::zeroed();
-        if libc::clock_gettime(libc::CLOCK_REALTIME, &mut cur) != 0 { return -1; }
+        if libc::clock_gettime(clockid as _, &mut cur) != 0 {
+            return -1;
+        }
         let cur_ns = cur.tv_sec as i128 * 1_000_000_000 + cur.tv_nsec as i128;
-        if cur_ns >= deadline_ns { return -1; }
+        if cur_ns >= deadline_ns {
+            sem_set_errno(libc::ETIMEDOUT);
+            return -1;
+        }
         let sleep = ((deadline_ns - cur_ns).min(2_000_000) as u64).max(50_000);
-        let req = libc::timespec { tv_sec: (sleep / 1_000_000_000) as _, tv_nsec: (sleep % 1_000_000_000) as _ };
+        let req = libc::timespec {
+            tv_sec: (sleep / 1_000_000_000) as _,
+            tv_nsec: (sleep % 1_000_000_000) as _,
+        };
         libc::nanosleep(&req, std::ptr::null_mut());
     }
 }
-pub unsafe extern "C" fn sem_post(sem: *mut libc::sem_t) -> i32 { libc::sem_post(sem) }
+
+pub unsafe extern "C" fn sem_init(sem: *mut libc::sem_t, pshared: i32, value: u32) -> i32 {
+    if sem.is_null() {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    }
+    let host = Box::into_raw(Box::new(std::mem::zeroed::<libc::sem_t>()));
+    let rc = libc::sem_init(host, pshared, value);
+    if rc != 0 {
+        let _ = Box::from_raw(host);
+        return rc;
+    }
+    let hdr = BionicSemHeader {
+        host,
+        magic: BIONIC_SEM_MAGIC,
+        _pad: 0,
+    };
+    std::ptr::write_unaligned(sem as *mut BionicSemHeader, hdr);
+    0
+}
+
+pub unsafe extern "C" fn sem_destroy(sem: *mut libc::sem_t) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    let rc = libc::sem_destroy(host);
+    if rc == 0 {
+        let _ = Box::from_raw(host);
+        std::ptr::write_bytes(sem as *mut u8, 0, std::mem::size_of::<BionicSemHeader>());
+    }
+    rc
+}
+
+pub unsafe extern "C" fn sem_wait(sem: *mut libc::sem_t) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    libc::sem_wait(host)
+}
+
+pub unsafe extern "C" fn sem_trywait(sem: *mut libc::sem_t) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    libc::sem_trywait(host)
+}
+
+pub unsafe extern "C" fn sem_post(sem: *mut libc::sem_t) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    libc::sem_post(host)
+}
+
+pub unsafe extern "C" fn sem_getvalue(sem: *mut libc::sem_t, sval: *mut i32) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    if sval.is_null() {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    }
+    libc::sem_getvalue(host, sval)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub unsafe extern "C" fn sem_timedwait(sem: *mut libc::sem_t, abs_timeout: *const libc::timespec) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    libc::sem_timedwait(host, abs_timeout)
+}
+
+#[cfg(target_os = "macos")]
+pub unsafe extern "C" fn sem_timedwait(sem: *mut libc::sem_t, abs_timeout: *const libc::timespec) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    sem_trywait_until(host, libc::CLOCK_REALTIME, abs_timeout)
+}
+
+pub unsafe extern "C" fn sem_clockwait(
+    sem: *mut libc::sem_t,
+    clockid: i32,
+    abs_timeout: *const libc::timespec,
+) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    sem_trywait_until(host, clockid, abs_timeout)
+}
+
+pub unsafe extern "C" fn sem_timedwait_monotonic_np(
+    sem: *mut libc::sem_t,
+    abs_timeout: *const libc::timespec,
+) -> i32 {
+    sem_clockwait(sem, libc::CLOCK_MONOTONIC as i32, abs_timeout)
+}
 
 // sysconf
 pub unsafe extern "C" fn sysconf(name: i32) -> i64 {

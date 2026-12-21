@@ -329,7 +329,7 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
 
     soinfo.soname = if soname.is_empty() { name.to_string() } else { soname };
     soinfo.symtab = symtab_abs;
-    soinfo.symtab_size = strtab_size;
+    soinfo.symtab_size = 0;
     soinfo.strtab = strtab_abs;
     soinfo.strtab_size = strtab_size;
     soinfo.dependencies = resolved_deps;
@@ -384,30 +384,35 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
                     std::slice::from_raw_parts(bloom_filter_ptr, bloom_size);
                 let buckets = std::slice::from_raw_parts(buckets_ptr, nbuckets);
 
-                // Compute dynsym count from hash section size.
-                // .gnu.hash and .dynstr are adjacent in the ELF, so:
-                //   hash_section_size = strtab_vaddr - gnu_hash_vaddr
-                //   chains_len = (hash_section_size - 16 - bloom_size*8 - nbuckets*4) / 4
-                //   dynsym_count = symoffset + chains_len
-                let dynsym_count = if let (Some(gh), Some(st)) = (gnu_hash_addr, strtab) {
+                // Derive the exact .dynsym count and .gnu.hash chain count from
+                // section headers when available. The old `strtab - gnu_hash`
+                // heuristic assumes `.dynstr` immediately follows `.gnu.hash`
+                // and depends on section ordering/gaps, which undercounts real
+                // libraries (e.g. libmaesdk has 8488 dynsym entries but the
+                // heuristic produced 8301, rejecting valid symbol indices).
+                let (section_dynsym_count, section_gnu_hash_size) = unsafe {
+                    elf_section_counts(data, symtab, gnu_hash_addr)
+                };
+                let chains_len = if let Some(sec_size) = section_gnu_hash_size {
+                    sec_size
+                        .saturating_sub(16 + bloom_size * 8 + nbuckets * 4)
+                        / 4
+                } else if let (Some(gh), Some(st)) = (gnu_hash_addr, strtab) {
                     if st > gh {
                         let hash_section_size = (st - gh) as usize;
-                        let chains_data = hash_section_size
-                            .saturating_sub(16 + bloom_size * 8 + nbuckets * 4);
-                        let chains_len = chains_data / 4;
-                        symoffset + chains_len
+                        hash_section_size
+                            .saturating_sub(16 + bloom_size * 8 + nbuckets * 4)
+                            / 4
                     } else {
-                        // Fallback: approximate from second-to-last bucket chain end
-                        symoffset
+                        0
                     }
-                } else {
-                    symoffset
-                };
-                let chains_len = if dynsym_count > symoffset {
-                    dynsym_count - symoffset
                 } else {
                     0
                 };
+                let chain_derived_count = symoffset.saturating_add(chains_len);
+                let dynsym_count = section_dynsym_count
+                    .unwrap_or(chain_derived_count)
+                    .max(chain_derived_count);
                 let chains = if chains_len > 0 {
                     let chains_ptr = buckets_ptr.add(nbuckets);
                     std::slice::from_raw_parts(chains_ptr, chains_len)
@@ -422,6 +427,7 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
                 soinfo.gnu_bucket = buckets.to_vec();
                 soinfo.gnu_chain = chains.to_vec();
                 soinfo.dynsym_count = dynsym_count;
+                soinfo.symtab_size = dynsym_count.saturating_mul(24);
                 soinfo.set_gnu_hash_flag();
             }
         }
@@ -440,6 +446,7 @@ fn load_elf_inner(data: &[u8], fd: Option<i32>, name: &str) -> Result<LoadedElf,
                 soinfo.bucket = buckets.to_vec();
                 soinfo.chain = chains.to_vec();
                 soinfo.dynsym_count = nchains as usize;
+                soinfo.symtab_size = (nchains as usize).saturating_mul(24);
             }
         }
     }
@@ -477,6 +484,96 @@ fn phdr_flags_to_prot(flags: u32) -> i32 {
         prot |= libc::PROT_EXEC;
     }
     prot
+}
+
+/// Extract exact `.dynsym` entry count and `.gnu.hash` size from section
+/// headers when present and consistent with the dynamic table addresses.
+/// Returns `(dynsym_count, gnu_hash_size)`; each entry is `None` if no matching,
+/// well-formed section header is found.
+unsafe fn elf_section_counts(
+    data: &[u8],
+    symtab_vaddr: Option<u64>,
+    gnu_hash_vaddr: Option<u64>,
+) -> (Option<usize>, Option<usize>) {
+    const ELF64_EHDR_SIZE: usize = 64;
+    const ELF64_SHDR_SIZE: usize = 64;
+    const SHT_DYNSYM: u32 = 11;
+    const SHT_GNU_HASH: u32 = 0x6ffffff6;
+    if data.len() < ELF64_EHDR_SIZE {
+        return (None, None);
+    }
+    let read_u16 = |off: usize| -> Option<u16> {
+        data.get(off..off + 2)?.try_into().ok().map(u16::from_le_bytes)
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        data.get(off..off + 4)?.try_into().ok().map(u32::from_le_bytes)
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        data.get(off..off + 8)?.try_into().ok().map(u64::from_le_bytes)
+    };
+    let Some(e_shoff) = read_u64(40).map(|v| v as usize) else {
+        return (None, None);
+    };
+    let Some(e_shentsize) = read_u16(58).map(|v| v as usize) else {
+        return (None, None);
+    };
+    let Some(e_shnum) = read_u16(60).map(|v| v as usize) else {
+        return (None, None);
+    };
+    if e_shoff == 0 || e_shnum == 0 || e_shentsize < ELF64_SHDR_SIZE {
+        return (None, None);
+    }
+    let Some(shdrs_end) = e_shnum
+        .checked_mul(e_shentsize)
+        .and_then(|v| e_shoff.checked_add(v))
+    else {
+        return (None, None);
+    };
+    if shdrs_end > data.len() {
+        return (None, None);
+    }
+    let mut dynsym_count = None;
+    let mut gnu_hash_size = None;
+    for i in 0..e_shnum {
+        let Some(off) = e_shoff.checked_add(i * e_shentsize) else {
+            break;
+        };
+        let Some(sh_type) = read_u32(off + 4) else {
+            continue;
+        };
+        let Some(sh_addr) = read_u64(off + 16) else {
+            continue;
+        };
+        let Some(sh_size) = read_u64(off + 32).map(|v| v as usize) else {
+            continue;
+        };
+        let Some(sh_entsize) = read_u64(off + 56).map(|v| v as usize) else {
+            continue;
+        };
+        match sh_type {
+            SHT_DYNSYM => {
+                if let Some(expected) = symtab_vaddr {
+                    if sh_addr != expected {
+                        continue;
+                    }
+                }
+                let entsize = if sh_entsize == 0 { 24 } else { sh_entsize };
+                if entsize > 0 && sh_size % entsize == 0 {
+                    dynsym_count = Some(sh_size / entsize);
+                }
+            }
+            SHT_GNU_HASH => {
+                if let Some(expected) = gnu_hash_vaddr {
+                    if sh_addr != expected {
+                        continue;
+                    }
+                }
+                gnu_hash_size = Some(sh_size);
+            }
+            _ => {}
+        }
+    }
+    (dynsym_count, gnu_hash_size)
 }
 
 fn parse_elf_headers(data: &[u8]) -> Result<(u16, Vec<Phdr>, Option<Phdr>), LoadError> {

@@ -415,21 +415,26 @@ fn register_base64_class(env: *mut JNIEnv) {
 // ================================================================
 
 unsafe extern "C" fn Arrays_copyOfRange(_env: *mut JNIEnv, _clazz: jclass, data: jbyteArray, from: jint, to: jint) -> jobject {
-    if data.is_null() || to <= from {
+    if data.is_null() {
         return new_jbyte_array(&[]);
     }
     let bytes = read_jbyte_array(data);
-    let start = from.max(0) as usize;
-    let len = (to as usize).saturating_sub(start);
-    let mut out_len: i32 = 0;
-    let raw = crate::rust_bridge::arrays_copy_of_range_rust(
-        bytes.as_ptr() as *const c_void,
-        start as i32,
-        len as i32,
-        &mut out_len,
-    );
-    let v = take_boxed_bytes(raw, out_len);
-    new_jbyte_array(&v)
+    // Java `Arrays.copyOfRange`: invalid indices throw (return an empty array
+    // rather than risking OOB/abort), while `to > len` and `from == len` are
+    // legal and zero-padded.
+    if from < 0 || to < from || from as usize > bytes.len() {
+        return new_jbyte_array(&[]);
+    }
+    let start = from as usize;
+    let to = to as usize;
+    let out_len = to.saturating_sub(start);
+    let mut out = vec![0u8; out_len];
+    let copy_end = to.min(bytes.len());
+    if start < copy_end {
+        let n = copy_end - start;
+        out[..n].copy_from_slice(&bytes[start..copy_end]);
+    }
+    new_jbyte_array(&out)
 }
 
 fn register_arrays_class(env: *mut JNIEnv) {
@@ -831,4 +836,344 @@ pub fn register_all(env: *mut JNIEnv) {
     register_play_games_classes(env);
     register_marker_classes(env);
     log::info!("class_stubs: registered coverage classes with libjnivm-sys VM");
+}
+
+#[cfg(test)]
+mod tests {
+    //! Reproducing tests for BUG_HUNT_REPORT.md C9:
+    //! `Arrays.copyOfRange` ignores the source length and reads past the end
+    //! of the source array (UB) instead of zero-padding (Java semantics) and
+    //! mishandles negative indices.
+    //!
+    //! OOB/crash-prone cases run in isolated child test processes (the parent
+    //! spawns itself with `--exact <child> --ignored`), so a SIGSEGV/SIGABRT
+    //! is reported as a clean test failure instead of killing the runner.
+
+    use super::*;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const C9_CHILD_ENV: &str = "C9_CHILD";
+
+    fn child_active() -> bool {
+        std::env::var(C9_CHILD_ENV).as_deref() == Ok("1")
+    }
+
+    fn run_child_expect_success(test_name: &str, timeout: Duration) {
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                test_name,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(C9_CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn c9 child test process");
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait().expect("try_wait") {
+                Some(status) => {
+                    let mut out = String::new();
+                    let mut err = String::new();
+                    if let Some(mut s) = child.stdout.take() {
+                        let _ = s.read_to_string(&mut out);
+                    }
+                    if let Some(mut s) = child.stderr.take() {
+                        let _ = s.read_to_string(&mut err);
+                    }
+                    assert!(
+                        status.success(),
+                        "BUG CONFIRMED (C9): child `{}` failed ({:?}) — \
+                         Arrays.copyOfRange read out of bounds / crashed\n\
+                         stdout:\n{}\nstderr:\n{}",
+                        test_name,
+                        status,
+                        out,
+                        err
+                    );
+                    return;
+                }
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "BUG CONFIRMED (C9): child `{}` timed out after {:?}",
+                            test_name, timeout
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Constructs the same heap representation `take_boxed_bytes`/JNI uses for
+    /// a `byte[]`: `Box<Vec<jbyte>>` cast to a jobject.
+    fn make_byte_array(data: &[u8]) -> jbyteArray {
+        new_jbyte_array(data)
+    }
+
+    fn read_and_free_jbyte_array(arr: jbyteArray) -> Vec<u8> {
+        if arr.is_null() {
+            return Vec::new();
+        }
+        unsafe {
+            let v = &*(arr as *const Vec<jbyte>);
+            let out: Vec<u8> = v.iter().map(|&b| b as u8).collect();
+            drop(Box::from_raw(arr as *mut Vec<jbyte>));
+            out
+        }
+    }
+
+    /// Drives the real `Arrays.copyOfRange` native callback.
+    fn call_arrays_copy_of_range(data: &[u8], from: i32, to: i32) -> Vec<u8> {
+        let arr = make_byte_array(data);
+        let out = unsafe {
+            Arrays_copyOfRange(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                arr,
+                from,
+                to,
+            )
+        };
+        let result = read_and_free_jbyte_array(out);
+        unsafe { drop(Box::from_raw(arr as *mut Vec<jbyte>)) };
+        result
+    }
+
+    /// Fill the per-thread glibc tcache 0x20 size class with freed chunks
+    /// whose post-free metadata is non-zero. The 3-byte `Vec<jbyte>` cloned
+    /// inside `read_jbyte_array` reuses one of these chunks, so an OOB read
+    /// of its tail deterministically observes non-zero allocator metadata
+    /// rather than fresh zeroed pages.
+    fn prime_small_alloc_chunks() {
+        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(32);
+        for _ in 0..32 {
+            chunks.push(vec![0xAAu8; 16]);
+        }
+        drop(chunks);
+    }
+
+    /// Direct check of the Rust helper with a heap buffer followed by a
+    /// canary: requesting 11 bytes from a 3-byte source must not copy the
+    /// adjacent 0xA5 canary bytes (it should zero-pad or reject).
+    #[test]
+    fn c9_helper_to_beyond_source_reads_canary_instead_of_zero_padding() {
+        let mut backing = vec![0xA5u8; 64];
+        backing[..3].copy_from_slice(&[1, 2, 3]);
+
+        let mut out_len = 0i32;
+        let raw = unsafe {
+            crate::rust_bridge::arrays_copy_of_range_rust(
+                backing.as_ptr() as *const c_void,
+                3,
+                0,
+                11,
+                &mut out_len,
+            )
+        };
+        assert!(!raw.is_null());
+        assert_eq!(out_len, 11, "helper should return 11 bytes for len=11");
+
+        let out = unsafe { std::slice::from_raw_parts(raw, out_len as usize).to_vec() };
+        unsafe {
+            let slice = std::ptr::slice_from_raw_parts_mut(raw, out_len as usize);
+            drop(Box::from_raw(slice));
+        }
+
+        assert_eq!(&out[..3], &[1, 2, 3]);
+        assert_eq!(
+            &out[3..],
+            &[0u8; 8],
+            "BUG CONFIRMED (C9): arrays_copy_of_range_rust copied 8 canary bytes \
+             (0xA5) past the 3-byte source instead of zero-padding; out={:?}",
+            out
+        );
+    }
+
+    // ---------------- Parent tests (isolated child processes) ----------------
+
+    #[test]
+    fn c9_copy_of_range_zero_pads_when_to_exceeds_length() {
+        run_child_expect_success(
+            "jni::class_stubs::tests::c9_child_zero_pads_when_to_exceeds_length",
+            Duration::from_secs(15),
+        );
+    }
+
+    #[test]
+    fn c9_copy_of_range_start_past_end_returns_no_oob_bytes() {
+        run_child_expect_success(
+            "jni::class_stubs::tests::c9_child_start_past_end_returns_no_oob_bytes",
+            Duration::from_secs(15),
+        );
+    }
+
+    #[test]
+    fn c9_copy_of_range_guard_page_oob_when_to_exceeds_length() {
+        run_child_expect_success(
+            "jni::class_stubs::tests::c9_child_guard_page_oob_to_beyond_length",
+            Duration::from_secs(15),
+        );
+    }
+
+    #[test]
+    fn c9_copy_of_range_guard_page_oob_when_start_past_end() {
+        run_child_expect_success(
+            "jni::class_stubs::tests::c9_child_guard_page_oob_start_past_end",
+            Duration::from_secs(15),
+        );
+    }
+
+    #[test]
+    fn c9_copy_of_range_negative_indices_do_not_crash() {
+        run_child_expect_success(
+            "jni::class_stubs::tests::c9_child_negative_indices_do_not_crash",
+            Duration::from_secs(15),
+        );
+    }
+
+    // ---------------- Child tests (run via parent only) ----------------
+
+    #[test]
+    #[ignore]
+    fn c9_child_zero_pads_when_to_exceeds_length() {
+        if !child_active() {
+            return;
+        }
+        prime_small_alloc_chunks();
+        let out = call_arrays_copy_of_range(&[1, 2, 3], 0, 11);
+        assert_eq!(
+            out,
+            vec![1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0],
+            "BUG CONFIRMED (C9): Arrays.copyOfRange([1,2,3], 0, 11) must return \
+             Java zero-padded [1,2,3,0,0,0,0,0,0,0,0], got {:?}",
+            out
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn c9_child_start_past_end_returns_no_oob_bytes() {
+        if !child_active() {
+            return;
+        }
+        prime_small_alloc_chunks();
+        // Big-endianness-independent check: either Java-style rejection
+        // (empty) or zero-padding is acceptable; leaking bytes read past the
+        // 3-byte source is the bug.
+        let out = call_arrays_copy_of_range(&[1, 2, 3], 5, 10);
+        assert!(
+            out.is_empty() || out.iter().all(|&b| b == 0),
+            "BUG CONFIRMED (C9): Arrays.copyOfRange([1,2,3], 5, 10) returned \
+             out-of-bounds source bytes {:?}",
+            out
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn c9_child_negative_indices_do_not_crash() {
+        if !child_active() {
+            return;
+        }
+        // from=-5, to=-1: buggy code computes len = usize::MAX, casts to i32
+        // (-1), and constructs a slice with usize::MAX length → abort/panic.
+        let out = call_arrays_copy_of_range(&[1, 2, 3], -5, -1);
+        assert!(
+            out.is_empty(),
+            "BUG CONFIRMED (C9): negative indices (-5, -1) should be rejected \
+             (empty/throw), got {} bytes: {:?}",
+            out.len(),
+            out
+        );
+    }
+
+    unsafe fn with_guard_page_after<F: FnOnce(*const u8)>(data: &[u8], f: F) {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        assert!(page >= 4096, "unexpected page size {}", page);
+        let base = libc::mmap(
+            std::ptr::null_mut(),
+            page * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(base, libc::MAP_FAILED, "mmap failed");
+        let guard = (base as *mut u8).add(page);
+        assert_eq!(
+            libc::mprotect(guard as *mut libc::c_void, page, libc::PROT_NONE),
+            0,
+            "mprotect(PROT_NONE) failed"
+        );
+        let start = guard.sub(data.len());
+        std::ptr::copy_nonoverlapping(data.as_ptr(), start, data.len());
+        f(start as *const u8);
+        let _ = libc::munmap(base, page * 2);
+    }
+
+    #[test]
+    #[ignore]
+    fn c9_child_guard_page_oob_to_beyond_length() {
+        if !child_active() {
+            return;
+        }
+        let data = [1u8, 2, 3];
+        unsafe {
+            // 3 data bytes sit at the very end of a readable page; the next
+            // page is PROT_NONE. Requesting len = 11 must read into the guard
+            // page on buggy code.
+            with_guard_page_after(&data, |ptr| {
+                let mut out_len = 0i32;
+                let raw = crate::rust_bridge::arrays_copy_of_range_rust(
+                    ptr as *const c_void,
+                    3,
+                    0,
+                    11,
+                    &mut out_len,
+                );
+                if !raw.is_null() {
+                    let slice = std::ptr::slice_from_raw_parts_mut(raw, out_len.max(0) as usize);
+                    drop(Box::from_raw(slice));
+                }
+            });
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn c9_child_guard_page_oob_start_past_end() {
+        if !child_active() {
+            return;
+        }
+        let data = [1u8, 2, 3];
+        unsafe {
+            // Matches Arrays_copyOfRange([1,2,3], 5, 10): start = 5, len = 5.
+            // On buggy code `ptr.add(5)`/from_raw_parts reads the guard page.
+            with_guard_page_after(&data, |ptr| {
+                let mut out_len = 0i32;
+                let raw = crate::rust_bridge::arrays_copy_of_range_rust(
+                    ptr as *const c_void,
+                    3,
+                    5,
+                    5,
+                    &mut out_len,
+                );
+                if !raw.is_null() {
+                    let slice = std::ptr::slice_from_raw_parts_mut(raw, out_len.max(0) as usize);
+                    drop(Box::from_raw(slice));
+                }
+            });
+        }
+    }
 }

@@ -79,7 +79,23 @@ impl TextInputHandler {
 
     fn utf8_char_len(s: &str, byte_pos: usize) -> usize {
         if byte_pos >= s.len() { return 0; }
-        s[byte_pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+        let mut pos = byte_pos;
+        while pos < s.len() && !s.is_char_boundary(pos) {
+            pos += 1;
+        }
+        if pos >= s.len() { return 0; }
+        s[pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+    }
+
+    /// Byte length of the character immediately before `byte_pos`.
+    /// `byte_pos` is expected to be a char boundary; scanning backwards over
+    /// continuation bytes keeps this safe even if it is not.
+    fn prev_char_len(s: &str, byte_pos: usize) -> usize {
+        let mut pos = byte_pos.min(s.len());
+        while pos > 0 && !s.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        s[..pos].chars().next_back().map(|c| c.len_utf8()).unwrap_or(0)
     }
 
     fn prev_word_boundary(s: &str, byte_pos: usize) -> usize {
@@ -179,7 +195,7 @@ impl TextInputHandler {
                     self.current_text_position_utf = Self::utf8_count(&self.current_text[..new_pos]);
                 }
             } else if self.current_text_position > 0 {
-                let char_len = Self::utf8_char_len(&self.current_text, self.current_text_position - 1);
+                let char_len = Self::prev_char_len(&self.current_text, self.current_text_position);
                 if char_len > 0 && self.current_text_position >= char_len {
                     let prev = self.current_text_position - char_len;
                     self.current_text.drain(prev..self.current_text_position);
@@ -227,7 +243,7 @@ impl TextInputHandler {
                         self.current_text_position += char_len;
                         self.current_text_position_utf += 1;
                     } else if !is_right && self.current_text_position > 0 {
-                        let char_len = Self::utf8_char_len(&self.current_text, self.current_text_position - 1);
+                        let char_len = Self::prev_char_len(&self.current_text, self.current_text_position);
                         self.current_text_position -= char_len;
                         self.current_text_position_utf = self.current_text_position_utf.saturating_sub(1);
                     }
@@ -247,11 +263,16 @@ impl TextInputHandler {
                             self.current_text_position += char_len;
                             self.current_text_position_utf += 1;
                         } else if !is_right && self.current_text_position > 0 {
-                            let char_len = Self::utf8_char_len(&self.current_text, self.current_text_position - 1);
+                            let char_len = Self::prev_char_len(&self.current_text, self.current_text_position);
                             self.current_text_position -= char_len;
                             self.current_text_position_utf = self.current_text_position_utf.saturating_sub(1);
                         }
                     }
+                    // Keep the (non-shift) selection anchor in sync with the
+                    // caret; otherwise the next arrow press is mistaken for
+                    // collapsing a stale selection.
+                    self.current_text_copy_position = self.current_text_position;
+                    self.current_text_copy_position_utf = self.current_text_position_utf;
                 }
                 self.notify_caret();
             }
@@ -550,5 +571,89 @@ mod tests {
         h.disable();
         assert!(!h.is_enabled());
         assert_eq!(h.get_text(), "");
+    }
+
+    // --- C11: multibyte text must not panic on Backspace / Left-arrow ---
+    // The handler stores the caret as a byte offset. On non-ASCII text the
+    // caret sits after a multibyte char, so `pos - 1` lands *inside* that
+    // char and `utf8_char_len` slices at a non-char-boundary (panic).
+
+    #[test]
+    fn c11_backspace_after_multibyte_char_does_not_panic() {
+        // (initial text, text after one backspace, expected caret in chars)
+        let cases: &[(&str, &str, i32)] = &[
+            ("é", "", 0),      // 2-byte char
+            ("日", "", 0),     // 3-byte char
+            ("😀", "", 0),     // 4-byte char
+            ("aé", "a", 1),    // ASCII + 2-byte char
+            ("éa", "é", 1),    // 2-byte char + ASCII (caret after 'a')
+            ("aé日", "aé", 2), // mixed widths
+            ("日本語", "日本", 2),
+        ];
+        for &(initial, expected, expected_caret) in cases {
+            let mut h = new_handler();
+            h.enable(initial.to_string(), false);
+            h.on_text_input("\x08"); // Backspace
+            assert_eq!(h.get_text(), expected, "backspace on {:?}", initial);
+            assert_eq!(
+                h.get_cursor_position(),
+                expected_caret,
+                "caret after backspace on {:?}",
+                initial
+            );
+        }
+    }
+
+    #[test]
+    fn c11_left_arrow_through_multibyte_text_does_not_panic() {
+        // Walk the caret left across every char (including multibyte ones).
+        let mut h = new_handler();
+        h.enable("aé日😀".to_string(), false);
+        // 4 chars: a (1 byte), é (2), 日 (3), 😀 (4) = 10 bytes.
+        assert_eq!(h.get_cursor_position(), 4);
+
+        for expected in [3, 2, 1, 0] {
+            h.on_key_pressed(37, 0, 0); // KEYCODE_DPAD_LEFT, ACTION_DOWN
+            assert_eq!(
+                h.get_cursor_position(),
+                expected,
+                "caret should move one character left per arrow press"
+            );
+        }
+        assert_eq!(h.get_text(), "aé日😀", "navigation must not alter text");
+    }
+
+    #[test]
+    fn c11_left_arrow_single_multibyte_char_does_not_panic() {
+        for initial in ["é", "日", "😀", "aé", "éa"] {
+            let mut h = new_handler();
+            h.enable(initial.to_string(), false);
+            h.on_key_pressed(37, 0, 0); // LEFT
+            let expected_utf = initial.chars().count() as i32 - 1;
+            assert_eq!(h.get_cursor_position(), expected_utf, "left on {:?}", initial);
+            assert_eq!(h.get_text(), initial);
+        }
+    }
+
+    #[test]
+    fn c11_right_arrow_and_shift_left_multibyte_do_not_panic() {
+        let mut h = new_handler();
+        h.enable("é日".to_string(), false);
+        // LEFT back over both chars (buggy path: pos-1 inside multibyte char)
+        h.on_key_pressed(37, 0, 0);
+        h.on_key_pressed(37, 0, 0);
+        assert_eq!(h.get_cursor_position(), 0);
+        // RIGHT forward over both chars (boundary path, should work)
+        h.on_key_pressed(39, 0, 0);
+        assert_eq!(h.get_cursor_position(), 1);
+        h.on_key_pressed(39, 0, 0);
+        assert_eq!(h.get_cursor_position(), 2);
+
+        // Shift+LEFT from the end: also uses pos-1 inside a multibyte char.
+        let mut h2 = new_handler();
+        h2.enable("aé日".to_string(), false);
+        h2.on_key_pressed(37, 0, 1 /* KEY_MOD_SHIFT */);
+        assert_eq!(h2.get_cursor_position(), 2);
+        assert_eq!(h2.get_text(), "aé日");
     }
 }

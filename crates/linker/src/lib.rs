@@ -72,6 +72,12 @@ static STATE: LazyLock<RwLock<LinkerState>> = LazyLock::new(|| RwLock::new(Linke
 static HOST_DLSYM_CACHE: LazyLock<std::sync::Mutex<HashMap<String, Option<usize>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// Stable NUL-terminated copies of library names handed to C consumers via
+/// `linker_rust_get_library_name` / `dladdr`'s `dli_fname`. Keyed by name so a
+/// CString buffer never moves once published.
+static LIB_NAME_CSTR_CACHE: LazyLock<std::sync::Mutex<HashMap<String, std::ffi::CString>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Set by load_library_internal / the game-lib path: true if the most recent
 /// ELF load had unresolved relocations. ModLoader refuses to run entry points
 /// of a library whose GOT was not fully bound (calling into a lazy-PLT
@@ -1323,14 +1329,28 @@ pub unsafe extern "C" fn linker_rust_get_library_dynamic(handle: Handle) -> usiz
 /// if the handle is invalid. The pointer stays valid while the lib is loaded.
 #[no_mangle]
 pub unsafe extern "C" fn linker_rust_get_library_name(handle: Handle) -> *const libc::c_char {
-    let state = match STATE.read() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null(),
+    let name = {
+        let state = match STATE.read() {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null(),
+        };
+        match state.libraries_by_handle.get(&handle) {
+            Some(lib) => lib.soinfo.name.clone(),
+            None => return std::ptr::null(),
+        }
     };
-    state
-        .libraries_by_handle
-        .get(&handle)
-        .map(|lib| lib.soinfo.name.as_ptr() as *const libc::c_char)
+    let mut cache = match LIB_NAME_CSTR_CACHE.lock() {
+        Ok(c) => c,
+        Err(p) => p.into_inner(),
+    };
+    if !cache.contains_key(&name) {
+        let c = std::ffi::CString::new(name.clone())
+            .unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
+        cache.insert(name.clone(), c);
+    }
+    cache
+        .get(&name)
+        .map(|c| c.as_ptr() as *const libc::c_char)
         .unwrap_or(std::ptr::null())
 }
 

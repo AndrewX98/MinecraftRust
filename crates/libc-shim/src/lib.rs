@@ -32,7 +32,13 @@ use std::ffi::c_void;
 use std::ffi::CString;
 use types::*;
 
+#[cfg(target_arch = "x86_64")]
+pub type jmp_buf = [u8; 88];
+#[cfg(not(target_arch = "x86_64"))]
 pub type jmp_buf = [u8; 200];
+#[cfg(target_arch = "x86_64")]
+pub type sigjmp_buf = [u8; 96];
+#[cfg(not(target_arch = "x86_64"))]
 pub type sigjmp_buf = [u8; 200];
 
 #[no_mangle]
@@ -168,7 +174,8 @@ static SHIMMED_SYMBOLS: &[&str] = &[
     "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait",
     "eventfd",
     "sem_init", "sem_destroy", "sem_wait", "sem_timedwait", "sem_post",
-    "setjmp", "longjmp",
+    "sem_trywait", "sem_getvalue", "sem_clockwait", "sem_timedwait_monotonic_np",
+    "setjmp", "longjmp", "_setjmp", "_longjmp",
     "sysconf",
     "__system_property_find", "__system_property_get", "__system_property_read_callback",
     // pthreads
@@ -593,8 +600,14 @@ unsafe fn get_symbol_ptr(name: &str) -> *mut c_void {
         "sem_wait" => misc::sem_wait as *mut c_void,
         "sem_timedwait" => misc::sem_timedwait as *mut c_void,
         "sem_post" => misc::sem_post as *mut c_void,
+        "sem_trywait" => misc::sem_trywait as *mut c_void,
+        "sem_getvalue" => misc::sem_getvalue as *mut c_void,
+        "sem_clockwait" => misc::sem_clockwait as *mut c_void,
+        "sem_timedwait_monotonic_np" => misc::sem_timedwait_monotonic_np as *mut c_void,
         "setjmp" => misc::setjmp as *mut c_void,
         "longjmp" => misc::longjmp as *mut c_void,
+        "_setjmp" => misc::_setjmp as *mut c_void,
+        "_longjmp" => misc::_longjmp as *mut c_void,
         "sysconf" => misc::sysconf as *mut c_void,
         "__system_property_find" => misc::__system_property_find as *mut c_void,
         "__system_property_get" => misc::__system_property_get as *mut c_void,

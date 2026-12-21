@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::net::TcpStream;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::{Arc, Mutex};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use libjnivm_sys::*;
 use tungstenite::stream::MaybeTlsStream;
@@ -21,6 +23,48 @@ static WS_STATES: OnceLock<Mutex<HashMap<usize, Arc<Mutex<WebSocketState>>>>> = 
 
 fn ws_states() -> &'static Mutex<HashMap<usize, Arc<Mutex<WebSocketState>>>> {
     WS_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Wait until `fd` is readable (or `timeout` elapses, or poll errors).
+/// Called without holding the stream mutex.
+fn wait_socket_readable(fd: RawFd, timeout: Duration) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            // Let the subsequent read surface the actual socket error.
+            return true;
+        }
+    }
+}
+
+/// Temporarily switch the underlying socket between blocking and non-blocking
+/// mode. Always called while holding the stream mutex so writes from
+/// `sendMessage`/`disconnect` still observe the normal blocking semantics.
+fn set_stream_nonblocking(
+    ws: &mut tungstenite::WebSocket<MaybeTlsStream<TcpStream>>,
+    nonblocking: bool,
+) {
+    match ws.get_mut() {
+        MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_nonblocking(nonblocking);
+        }
+        MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.sock.set_nonblocking(nonblocking);
+        }
+        _ => {}
+    }
 }
 
 // Helper to get JNI vtable
@@ -226,7 +270,7 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
             req
         };
 
-        let (ws_stream, _response) = match tungstenite::connect(request) {
+        let (mut ws_stream, _response) = match tungstenite::connect(request) {
             Ok(r) => r,
             Err(tungstenite::Error::Http(resp)) => {
                 log::error!(
@@ -255,6 +299,24 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
 
         log::info!("WebSocket connected");
 
+        // Reads are performed in non-blocking mode while holding the stream
+        // mutex, and the reader waits for socket readability with `poll`
+        // *outside* the mutex. This keeps `sendMessage` / `disconnect` able to
+        // acquire the mutex immediately on an idle connection.
+        const READ_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+        let mut socket_fd: Option<RawFd> = None;
+        match ws_stream.get_mut() {
+            MaybeTlsStream::Plain(tcp) => {
+                let _ = tcp.set_read_timeout(Some(READ_POLL_TIMEOUT));
+                socket_fd = Some(tcp.as_raw_fd());
+            }
+            MaybeTlsStream::Rustls(tls) => {
+                let _ = tls.sock.set_read_timeout(Some(READ_POLL_TIMEOUT));
+                socket_fd = Some(tls.sock.as_raw_fd());
+            }
+            _ => {}
+        }
+
         let stream = Arc::new(Mutex::new(ws_stream));
 
         {
@@ -277,6 +339,9 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
         // Read messages in a loop
         use tungstenite::Message;
 
+        // True initially and after each delivered message so any frames already
+        // buffered inside tungstenite are drained before we fall back to poll().
+        let mut try_read_now = true;
         loop {
             let connected = {
                 match thread_state.lock() {
@@ -288,16 +353,45 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
                 break;
             }
 
+            if !try_read_now {
+                match socket_fd {
+                    Some(fd) => {
+                        // Wait for the socket without holding `stream`.
+                        if !wait_socket_readable(fd, READ_POLL_TIMEOUT) {
+                            continue;
+                        }
+                        let connected = {
+                            match thread_state.lock() {
+                                Ok(s) => s.connected,
+                                Err(_) => false,
+                            }
+                        };
+                        if !connected {
+                            break;
+                        }
+                    }
+                    None => {
+                        // No pollable fd: fall back to the read timeout below.
+                    }
+                }
+            }
+
             let msg = {
                 let mut guard = match stream.lock() {
                     Ok(g) => g,
                     Err(_) => break,
                 };
-                guard.read()
+                // Non-blocking read: the stream mutex is never held while
+                // waiting for network data.
+                set_stream_nonblocking(&mut guard, true);
+                let result = guard.read();
+                set_stream_nonblocking(&mut guard, false);
+                result
             };
 
             match msg {
                 Ok(Message::Text(text)) => {
+                    try_read_now = true;
                     log::debug!("WebSocket got text: {}", text);
                     let vm = jnivm_create_vm();
                     let env = jnivm_get_env(vm);
@@ -311,6 +405,7 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
                     }
                 }
                 Ok(Message::Binary(data)) => {
+                    try_read_now = true;
                     log::debug!("WebSocket got binary: {} bytes", data.len());
                     // libjnivm-sys does not support NewDirectByteBuffer or ByteBuffer.wrap
                     // Skip onBinaryMessage callback for now
@@ -326,8 +421,24 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_connect(
                     }
                     break;
                 }
-                Ok(Message::Ping(_)) => {}
-                Ok(_) => {}
+                Ok(Message::Ping(_)) => {
+                    try_read_now = true;
+                }
+                Ok(_) => {
+                    try_read_now = true;
+                }
+                Err(tungstenite::Error::Io(ref e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    // No complete message available; wait for readability
+                    // outside the stream mutex.
+                    try_read_now = false;
+                }
                 Err(e) => {
                     log::error!("WebSocket read error: {}", e);
                     break;
@@ -443,17 +554,36 @@ pub unsafe extern "C" fn Java_com_xbox_httpclient_HttpClientWebSocket_disconnect
     _id: jint,
 ) {
     let key = self_ as usize;
-    if let Ok(states) = ws_states().lock() {
-        if let Some(state) = states.get(&key) {
-            if let Ok(mut s) = state.lock() {
+
+    // Clone the state Arc while holding WS_STATES, then release the global map
+    // lock before waiting on any per-connection lock.
+    let state = if let Ok(states) = ws_states().lock() {
+        states.get(&key).cloned()
+    } else {
+        None
+    };
+
+    let state = match state {
+        Some(s) => s,
+        None => return,
+    };
+
+    // Mark disconnected and take the stream under a short-lived state lock.
+    let stream = {
+        match state.lock() {
+            Ok(mut s) => {
                 s.connected = false;
-                // Close the stream
-                if let Some(stream) = s.stream.take() {
-                    if let Ok(mut guard) = stream.lock() {
-                        let _ = guard.close(None);
-                    }
-                }
+                s.stream.take()
             }
+            Err(_) => return,
+        }
+    };
+
+    // Close the stream without holding WS_STATES or the state lock. The reader
+    // releases the stream mutex within its short read-poll timeout.
+    if let Some(stream) = stream {
+        if let Ok(mut guard) = stream.lock() {
+            let _ = guard.close(None);
         }
     }
 }
@@ -512,4 +642,237 @@ pub fn register(env: *mut JNIEnv) {
         jnivm_register_natives(env, cls, methods.as_ptr(), methods.len() as i32);
     }
     log::info!("Registered HttpClientWebSocket native methods");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // A fake JNIEnv backed by the real libjnivm-sys VM: its GetStringUTFChars
+    // treats a jstring as a NUL-terminated C string pointer (see
+    // libjnivm-sys/src/impl_strings.rs), and GetObjectClass/GetMethodID are
+    // safe no-ops for unknown handles. That lets us drive the real
+    // HttpClientWebSocket native entry points without the game.
+    fn test_env() -> *mut JNIEnv {
+        unsafe {
+            let vm = jnivm_create_vm();
+            jnivm_get_env(vm)
+        }
+    }
+
+    fn as_jstring(s: &str) -> (std::ffi::CString, jstring) {
+        let c = std::ffi::CString::new(s).unwrap();
+        let p = c.as_ptr() as jstring;
+        (c, p)
+    }
+
+    /// Local WebSocket server that completes the handshake and then stays
+    /// completely silent (never reads or writes) until the process exits.
+    /// A real reader blocks in `read()` waiting for server frames.
+    fn start_silent_ws_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                if let Ok(ws) = tungstenite::accept(stream) {
+                    // Hold the connection open and silent.
+                    std::thread::sleep(Duration::from_secs(60));
+                    drop(ws);
+                }
+            }
+        });
+        format!("ws://{}/", addr)
+    }
+
+    /// Drives the real init + connect path against a silent server and waits
+    /// until the reader thread is blocked inside `stream.lock() -> read()`.
+    fn connect_to_silent_server(key: usize) -> Arc<Mutex<WebSocketState>> {
+        let env = test_env();
+        assert!(!env.is_null(), "libjnivm-sys env unavailable");
+        unsafe {
+            Java_com_xbox_httpclient_HttpClientWebSocket_init(env, key as jobject, 0);
+        }
+        let url = start_silent_ws_server();
+        let (_u, url_j) = as_jstring(&url);
+        let (_w, proto_j) = as_jstring("");
+        unsafe {
+            Java_com_xbox_httpclient_HttpClientWebSocket_connect(
+                env,
+                key as jobject,
+                url_j,
+                proto_j,
+            );
+        }
+
+        let state = {
+            let states = ws_states().lock().unwrap();
+            states
+                .get(&key)
+                .cloned()
+                .expect("WebSocket state registered by init")
+        };
+
+        // Wait for the background connect thread to complete the handshake.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let connected = { state.lock().unwrap().connected };
+            if connected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "websocket failed to connect to local silent server"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Wait until the reader is actually holding the stream mutex (blocked
+        // in read()) so the send/disconnect path deterministically contends
+        // for it. On a fixed implementation this may never happen; cap the
+        // wait and proceed either way.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            let stream = { state.lock().unwrap().stream.clone() };
+            if let Some(st) = stream {
+                if st.try_lock().is_err() {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        state
+    }
+
+    fn run_child_with_timeout(test_name: &str, timeout: Duration) {
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                test_name,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("WS_C10_CHILD", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn child test process");
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait().expect("try_wait") {
+                Some(status) => {
+                    let mut out = String::new();
+                    let mut err = String::new();
+                    if let Some(mut s) = child.stdout.take() {
+                        let _ = s.read_to_string(&mut out);
+                    }
+                    if let Some(mut s) = child.stderr.take() {
+                        let _ = s.read_to_string(&mut err);
+                    }
+                    assert!(
+                        status.success(),
+                        "child `{}` failed ({:?})\nstdout:\n{}\nstderr:\n{}",
+                        test_name,
+                        status,
+                        out,
+                        err
+                    );
+                    return;
+                }
+                None => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "BUG CONFIRMED (C10): `{}` did not finish within {:?} — \
+                             blocked/deadlocked while reader holds the stream mutex across blocking read()",
+                            test_name, timeout
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn c10_send_message_does_not_hang_while_reader_is_blocked() {
+        run_child_with_timeout(
+            "jni::websocket::tests::c10_child_send_message_should_not_block",
+            Duration::from_secs(3),
+        );
+    }
+
+    #[test]
+    fn c10_disconnect_does_not_hang_while_reader_is_blocked() {
+        run_child_with_timeout(
+            "jni::websocket::tests::c10_child_disconnect_should_not_block",
+            Duration::from_secs(3),
+        );
+    }
+
+    // ---- Child tests run in an isolated subprocess by the tests above. ----
+    // They are #[ignore]d and no-op unless spawned by the parent (which sets
+    // WS_C10_CHILD=1), so `cargo test -- --ignored` cannot hang the suite.
+
+    #[test]
+    #[ignore]
+    fn c10_child_send_message_should_not_block() {
+        if std::env::var("WS_C10_CHILD").as_deref() != Ok("1") {
+            eprintln!("c10 child test: run via c10_send_message_does_not_hang");
+            return;
+        }
+        let key = 0x1000usize;
+        let _state = connect_to_silent_server(key);
+        let env = test_env();
+        let (_msg, msg_j) = as_jstring("hello");
+
+        let start = Instant::now();
+        let ok = unsafe {
+            Java_com_xbox_httpclient_HttpClientWebSocket_sendMessage(
+                env,
+                key as jobject,
+                msg_j,
+            )
+        };
+        let elapsed = start.elapsed();
+        assert_eq!(ok, 1, "sendMessage should succeed on an open connection");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "sendMessage blocked for {:?} waiting on the reader's stream mutex",
+            elapsed
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn c10_child_disconnect_should_not_block() {
+        if std::env::var("WS_C10_CHILD").as_deref() != Ok("1") {
+            eprintln!("c10 child test: run via c10_disconnect_does_not_hang");
+            return;
+        }
+        let key = 0x2000usize;
+        let _state = connect_to_silent_server(key);
+        let env = test_env();
+
+        let start = Instant::now();
+        unsafe {
+            Java_com_xbox_httpclient_HttpClientWebSocket_disconnect(env, key as jobject, 0);
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "disconnect blocked for {:?} waiting on the reader's stream mutex",
+            elapsed
+        );
+    }
 }

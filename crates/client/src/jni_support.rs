@@ -233,21 +233,35 @@ pub unsafe extern "C" fn jni_support_new() -> *mut c_void {
         game_cond: Condvar::new(),
     });
 
-    let ptr = Box::into_raw(support);
-    // Store in the global state for FakeLooper callbacks
+    // Store ownership in the global state for FakeLooper callbacks and return
+    // a non-owning pointer for the game. If a support object already exists,
+    // keep it so any raw pointer previously handed out stays valid.
     let lock = JNI_SUPPORT.get_or_init(|| Mutex::new(None));
-    *lock.lock().unwrap() = Some(Box::from_raw(ptr));
-    // Leak it again - the global state owns it
-    let ptr = Box::into_raw(lock.lock().unwrap().take().unwrap());
-    ptr as *mut c_void
+    let mut guard = lock.lock().unwrap();
+    if let Some(ref mut existing) = *guard {
+        return existing.as_mut() as *mut JniSupport as *mut c_void;
+    }
+    *guard = Some(support);
+    guard
+        .as_deref_mut()
+        .map(|s| s as *mut JniSupport as *mut c_void)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn jni_support_destroy(s: *mut c_void) {
     if s.is_null() { return; }
-    drop(Box::from_raw(s as *mut JniSupport));
     let lock = JNI_SUPPORT.get_or_init(|| Mutex::new(None));
-    *lock.lock().unwrap() = None;
+    let mut guard = lock.lock().unwrap();
+    let matches = guard
+        .as_deref()
+        .map(|support| std::ptr::eq(support as *const JniSupport, s as *const JniSupport))
+        .unwrap_or(false);
+    if matches {
+        // Dropping the box while clearing the slot keeps the global state
+        // consistent and avoids a dangling raw pointer / double free.
+        *guard = None;
+    }
 }
 
 #[no_mangle]
@@ -1881,6 +1895,51 @@ let msg = std::slice::from_raw_parts(elems as *const u8, len as usize);
         );
 
         log::info!("ecdsa: com/microsoft/xal/crypto/Ecdsa + EccPubKey registered");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// C8 reproducing test: `jni_support_new` must leave the `JniSupport`
+    /// object reachable through `with_support` (which `jni_support_request_exit_game`
+    /// / `stop_game` rely on). The buggy `take()` empties `JNI_SUPPORT`, so
+    /// `with_support` logs "JniSupport not initialized" and never runs the
+    /// closure. Also check `jni_support_destroy` clears the global so a later
+    /// `with_support` returns the default without touching freed memory.
+    #[test]
+    fn c8_jni_support_new_preserves_global_support_for_with_support() {
+        // Serialize with any other future test that touches the global VM/support.
+        static SUPPORT_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = SUPPORT_TEST_LOCK.lock().unwrap();
+
+        let support = unsafe { jni_support_new() };
+        assert!(!support.is_null(), "jni_support_new returned null");
+
+        let support_addr = support as usize;
+        let seen_same = with_support(|s| {
+            std::ptr::eq(s as *const JniSupport, support_addr as *const JniSupport)
+        });
+
+        // Cleanup regardless of the result so the buggy path doesn't leak the
+        // box or leave dangling state behind.
+        unsafe { jni_support_destroy(support) };
+
+        let seen_after_destroy = with_support(|s| {
+            std::ptr::eq(s as *const JniSupport, support_addr as *const JniSupport)
+        });
+
+        assert!(
+            seen_same,
+            "BUG CONFIRMED (C8): jni_support_new() removed the JniSupport box from \
+             JNI_SUPPORT via take(); with_support (and therefore request_exit_game / \
+             stop_game) sees None and never runs its closure"
+        );
+        assert!(
+            !seen_after_destroy,
+            "jni_support_destroy did not clear JNI_SUPPORT (stale/dangling global)"
+        );
     }
 }
 
