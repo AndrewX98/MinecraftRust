@@ -567,15 +567,15 @@ pub unsafe extern "C" fn pthread_cond_destroy(c: *mut bionic_pthread_cond_t) -> 
 }
 
 pub unsafe extern "C" fn pthread_cond_wait(c: *mut bionic_pthread_cond_t, m: *mut bionic_pthread_mutex_t) -> i32 {
-    libc::pthread_cond_wait(to_host_cond(c), to_host_mutex(m))
+    crate::errno::to_bionic_errno(libc::pthread_cond_wait(to_host_cond(c), to_host_mutex(m)))
 }
 
 pub unsafe extern "C" fn pthread_cond_broadcast(c: *mut bionic_pthread_cond_t) -> i32 {
-    libc::pthread_cond_broadcast(to_host_cond(c))
+    crate::errno::to_bionic_errno(libc::pthread_cond_broadcast(to_host_cond(c)))
 }
 
 pub unsafe extern "C" fn pthread_cond_signal(c: *mut bionic_pthread_cond_t) -> i32 {
-    libc::pthread_cond_signal(to_host_cond(c))
+    crate::errno::to_bionic_errno(libc::pthread_cond_signal(to_host_cond(c)))
 }
 
 unsafe fn cond_timedwait_with_clock(
@@ -614,13 +614,13 @@ pub unsafe extern "C" fn pthread_cond_timedwait(c: *mut bionic_pthread_cond_t, m
     let host = to_host_cond(c);
     if host.is_null() { return libc::EINVAL; }
     let clock = host_cond_clock_of(host);
-    cond_timedwait_with_clock(c, m, clock, ts)
+    crate::errno::to_bionic_errno(cond_timedwait_with_clock(c, m, clock, ts))
 }
 
 // Android extension: always interprets the timeout as CLOCK_MONOTONIC,
 // regardless of how the condition variable was initialized.
 pub unsafe extern "C" fn pthread_cond_timedwait_monotonic_np(c: *mut bionic_pthread_cond_t, m: *mut bionic_pthread_mutex_t, ts: *const libc::timespec) -> i32 {
-    cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts)
+    crate::errno::to_bionic_errno(cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts))
 }
 
 pub unsafe extern "C" fn pthread_cond_clockwait(
@@ -631,13 +631,13 @@ pub unsafe extern "C" fn pthread_cond_clockwait(
 ) -> i32 {
     let host_clock = crate::time::host_clock_id(clock as u32);
     if host_clock == libc::CLOCK_MONOTONIC {
-        return cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts);
+        return crate::errno::to_bionic_errno(cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts));
     }
     #[cfg(not(target_os = "macos"))]
     if clock == libc::CLOCK_BOOTTIME {
-        return cond_timedwait_with_clock(c, m, COND_CLOCK_BOOTTIME, ts);
+        return crate::errno::to_bionic_errno(cond_timedwait_with_clock(c, m, COND_CLOCK_BOOTTIME, ts));
     }
-    cond_timedwait_with_clock(c, m, COND_CLOCK_REALTIME, ts)
+    crate::errno::to_bionic_errno(cond_timedwait_with_clock(c, m, COND_CLOCK_REALTIME, ts))
 }
 
 pub unsafe extern "C" fn pthread_condattr_init(attr: *mut bionic_pthread_condattr_t) -> i32 {
