@@ -133,45 +133,37 @@ jobs:
           MCPELAUNCHER_CAPTURE_MAX: "4"
         run: |
           mkdir -p ~/.local/share/mcpelauncher ~/.cache/mcpelauncher
-          ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
-            > "$RUNNER_TEMP/game.log" 2>&1 &
-          PID=$!
+          (
+            echo "target create ./target/aarch64-apple-darwin/release/client"
+            echo "settings set target.run-args -dg $RUNNER_TEMP/mc-game"
+            echo "process launch -o $RUNNER_TEMP/game.log -e $RUNNER_TEMP/game-stderr.log"
+            echo "thread list"
+            echo "thread backtrace all"
+            echo "register read"
+            echo "process kill"
+            echo "quit"
+          ) | lldb > "$RUNNER_TEMP/game-lldb-run.txt" 2>&1 &
+          LLDBPID=$!
           sleep 25
-          if kill -0 $PID 2>/dev/null; then
-            sample $PID 2 -file "$RUNNER_TEMP/game-sample.txt" >/dev/null 2>&1 || true
-            BASE=$(grep -o "libminecraftpe.so' at [0-9a-f]*" "$RUNNER_TEMP/game.log" | tail -1 | awk '{print $3}')
-            TAB=$(printf '0x%x' $((0x$BASE + 0x1407f580)))
-            GLOB=$(printf '0x%x' $((0x$BASE + 0x1445c880)))
-            (
-              sleep 8
-              echo "thread list"
-              echo "script proc=lldb.debugger.GetSelectedTarget().GetProcess(); ts=[proc.GetThreadAtIndex(i) for i in range(proc.GetNumThreads())]; print('STOPS', [(t.GetIndexID(), t.GetStopReason()) for t in ts]); cs=[t for t in ts if t.GetStopReason()==lldb.eStopReasonException]; cs and lldb.debugger.HandleCommand('thread select %d' % cs[0].GetIndexID())"
-              echo "register read"
-              echo "memory read -s 8 -f x -c 9 --force $TAB"
-              echo "memory read -s 8 -f x -c 4 --force $GLOB"
-              echo "thread backtrace all"
-              echo "detach"
-              echo "quit"
-            ) | lldb -p $PID > "$RUNNER_TEMP/game-lldb.txt" 2>&1 &
-            LL=$!
-            for i in $(seq 1 45); do
-              kill -0 $LL 2>/dev/null || break
-              sleep 1
-            done
-            kill -9 $LL 2>/dev/null || true
+          CLIENTPID=$(pgrep -f "release/client -dg" | head -1 || true)
+          if [ -n "$CLIENTPID" ] && kill -0 "$CLIENTPID" 2>/dev/null; then
+            sample "$CLIENTPID" 2 -file "$RUNNER_TEMP/game-sample.txt" >/dev/null 2>&1 || true
           fi
           for i in $(seq 1 110); do
-            kill -0 $PID 2>/dev/null || break
+            kill -0 $LLDBPID 2>/dev/null || break
             sleep 1
           done
-          kill $PID 2>/dev/null || true
+          kill $LLDBPID 2>/dev/null || true
           sleep 1
-          kill -9 $PID 2>/dev/null || true
-          wait $PID 2>/dev/null || true
-          tail -160 "$RUNNER_TEMP/game.log"
-          if [ -f "$RUNNER_TEMP/game-lldb.txt" ]; then
-            echo "=== LLDB ATTACH ==="
-            head -400 "$RUNNER_TEMP/game-lldb.txt"
+          pkill -f "release/client -dg" 2>/dev/null || true
+          sleep 1
+          pkill -9 -f "release/client -dg" 2>/dev/null || true
+          wait $LLDBPID 2>/dev/null || true
+          if [ -f "$RUNNER_TEMP/game-stderr.log" ]; then cat "$RUNNER_TEMP/game-stderr.log" >> "$RUNNER_TEMP/game.log"; fi
+          tail -160 "$RUNNER_TEMP/game.log" 2>/dev/null || true
+          if [ -f "$RUNNER_TEMP/game-lldb-run.txt" ]; then
+            echo "=== LLDB RUN ==="
+            head -500 "$RUNNER_TEMP/game-lldb-run.txt"
           fi
           if [ -f "$RUNNER_TEMP/game-sample.txt" ]; then
             echo "=== SAMPLE ==="
