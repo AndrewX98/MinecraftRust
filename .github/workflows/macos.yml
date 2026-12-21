@@ -135,8 +135,7 @@ jobs:
           mkdir -p ~/.local/share/mcpelauncher ~/.cache/mcpelauncher
           (
             echo "target create ./target/aarch64-apple-darwin/release/client"
-            echo "settings set target.run-args -dg $RUNNER_TEMP/mc-game"
-            echo "process launch -o $RUNNER_TEMP/game.log -e $RUNNER_TEMP/game-stderr.log"
+            echo "process launch -o $RUNNER_TEMP/game.log -e $RUNNER_TEMP/game-stderr.log -- -dg $RUNNER_TEMP/mc-game"
             echo "thread list"
             echo "thread backtrace all"
             echo "register read"
