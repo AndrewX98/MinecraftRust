@@ -73,6 +73,10 @@ static REGISTRY: Mutex<Option<HashMap<i32, KqEntry>>> = Mutex::new(None);
 
 struct KqEntry {
     kq_fd: i32,
+    // (fd, kevent filter) -> caller's epoll_event.data. WebRTC's
+    // PhysicalSocketServer stores its own dispatcher id here and expects it
+    // back verbatim from epoll_wait.
+    data: HashMap<(usize, i16), u64>,
 }
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<i32, KqEntry>) -> R) -> R {
@@ -83,7 +87,8 @@ fn with_registry<R>(f: impl FnOnce(&mut HashMap<i32, KqEntry>) -> R) -> R {
 
 fn events_to_filters(events: u32) -> Vec<(i16, u16)> {
     let mut out = Vec::new();
-    let mut base_flags: u16 = EV_ADD | EV_CLEAR;
+    // epoll is level-triggered by default; only EPOLLET maps to EV_CLEAR.
+    let mut base_flags: u16 = EV_ADD;
     if events & EPOLLET != 0 { base_flags |= EV_CLEAR; }
     if events & EPOLLONESHOT != 0 { base_flags |= EV_ONESHOT; }
     if events & (EPOLLIN | EPOLLPRI | EPOLLRDHUP) != 0 { out.push((EVFILT_READ, base_flags)); }
@@ -127,23 +132,50 @@ pub unsafe fn epoll_create1_impl(flags: i32) -> i32 {
     if flags & 0o2000000 != 0 {
         libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
-    with_registry(|reg| { reg.insert(fd, KqEntry { kq_fd: fd }); });
+    with_registry(|reg| { reg.insert(fd, KqEntry { kq_fd: fd, data: HashMap::new() }); });
     fd
 }
 
 pub unsafe fn epoll_ctl_impl(epfd: i32, op: i32, fd: i32, event: *mut epoll_event) -> i32 {
     let known = with_registry(|reg| reg.contains_key(&epfd));
     if !known { crate::errno::__set_errno(libc::EINVAL); return -1; }
-    let changes: Vec<kevent> = match op {
-        EPOLL_CTL_DEL => vec![make_kevent(fd as usize, EVFILT_READ, EV_DELETE), make_kevent(fd as usize, EVFILT_WRITE, EV_DELETE)],
+    match op {
         EPOLL_CTL_ADD | EPOLL_CTL_MOD => {
             let ev = if event.is_null() { epoll_event { events: 0, u64_: 0 } } else { *event };
-            events_to_filters(ev.events).into_iter().map(|(f, fl)| make_kevent(fd as usize, f, fl)).collect()
+            let filters = events_to_filters(ev.events);
+            let changes: Vec<kevent> = filters.iter().map(|&(f, fl)| make_kevent(fd as usize, f, fl)).collect();
+            let ret = kevent(epfd, changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null());
+            if ret < 0 { return -1; }
+            with_registry(|reg| {
+                if let Some(entry) = reg.get_mut(&epfd) {
+                    entry.data.retain(|&(f, _), _| f != fd as usize);
+                    for &(f, _) in &filters {
+                        entry.data.insert((fd as usize, f), ev.u64_);
+                    }
+                }
+            });
+            0
         }
-        _ => { crate::errno::__set_errno(libc::EINVAL); return -1; }
-    };
-    let ret = kevent(epfd, changes.as_ptr(), changes.len() as i32, std::ptr::null_mut(), 0, std::ptr::null());
-    if ret < 0 { -1 } else { 0 }
+        EPOLL_CTL_DEL => {
+            let changes: Vec<kevent> = with_registry(|reg| {
+                let Some(entry) = reg.get_mut(&epfd) else { return Vec::new() };
+                let filters: Vec<i16> = entry.data.keys().filter(|&&(f, _)| f == fd as usize).map(|&(_, fl)| fl).collect();
+                entry.data.retain(|&(f, _), _| f != fd as usize);
+                if filters.is_empty() {
+                    vec![make_kevent(fd as usize, EVFILT_READ, EV_DELETE), make_kevent(fd as usize, EVFILT_WRITE, EV_DELETE)]
+                } else {
+                    filters.into_iter().map(|f| make_kevent(fd as usize, f, EV_DELETE)).collect()
+                }
+            });
+            let mut first_err = 0;
+            for ch in changes {
+                let ret = kevent(epfd, &ch, 1, std::ptr::null_mut(), 0, std::ptr::null());
+                if ret < 0 && first_err == 0 { first_err = -1; }
+            }
+            if first_err != 0 { -1 } else { 0 }
+        }
+        _ => { crate::errno::__set_errno(libc::EINVAL); -1 }
+    }
 }
 
 pub unsafe fn epoll_wait_impl(epfd: i32, events: *mut epoll_event, maxevents: i32, timeout: i32) -> i32 {
@@ -157,11 +189,15 @@ pub unsafe fn epoll_wait_impl(epfd: i32, events: *mut epoll_event, maxevents: i3
     let mut out: Vec<kevent> = vec![std::mem::zeroed(); maxevents as usize];
     let n = kevent(epfd, std::ptr::null(), 0, out.as_mut_ptr(), maxevents, ts);
     if n < 0 { return -1; }
+    let data_map: HashMap<(usize, i16), u64> = with_registry(|reg| {
+        reg.get(&epfd).map(|e| e.data.clone()).unwrap_or_default()
+    });
     for i in 0..n as usize {
         let k = out[i];
+        let data = data_map.get(&(k.ident, k.filter)).copied().unwrap_or(k.ident as u64);
         *events.add(i) = epoll_event {
             events: filters_to_events(k.filter, k.fflags, k.flags) | (if k.flags & EV_ERROR != 0 { EPOLLERR } else { 0 }),
-            u64_: k.ident as u64,
+            u64_: data,
         };
     }
     n
