@@ -7,6 +7,10 @@ on:
         description: 'Download Bedrock APK and run the real game (arm64, software GL)'
         type: boolean
         default: true
+      arm64_only:
+        description: 'Only run the macOS arm64 job (skip Linux + macOS x86_64)'
+        type: boolean
+        default: true
 
 env:
   # keep CI output clean; local builds still show diagnostics
@@ -14,6 +18,7 @@ env:
 
 jobs:
   build:
+    if: ${{ !inputs.arm64_only || matrix.march == 'arm64' }}
     strategy:
       fail-fast: false
       matrix:
@@ -175,6 +180,7 @@ jobs:
           if-no-files-found: warn
 
   linux-x86_64:
+    if: ${{ !inputs.arm64_only }}
     name: Linux x86_64
     runs-on: ubuntu-24.04
     steps:
