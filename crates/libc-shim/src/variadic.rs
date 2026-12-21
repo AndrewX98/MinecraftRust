@@ -20,7 +20,19 @@ use crate::errno::{__errno, host_errno_location};
 type VaListPtr = *mut c_void;
 
 fn va_ptr(args: &mut VaList) -> VaListPtr {
-    args as *mut VaList as *mut c_void
+    // On Apple arm64 a Rust/c `va_list` is a pointer to the stack argument
+    // slots (repr(transparent) over that pointer); host `v*printf` expects the
+    // pointer itself, not the address of the VaList wrapper. On x86_64 the
+    // VaList is the register-save struct and `&mut args` is the C va_list
+    // pointer (array decay).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        unsafe { *(args as *const VaList as *const *mut c_void) }
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        args as *mut VaList as *mut c_void
+    }
 }
 
 // v* entry points not already exposed by crate::stdio
@@ -94,26 +106,21 @@ unsafe fn update_errno(ret: c_int) -> c_int {
     ret
 }
 
-pub unsafe extern "C" fn shim_open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+/// Fixed-arity signature: Android callers compiled for AAPCS64 pass the mode
+/// argument in x2; Apple's variadic convention would expect it on the stack.
+/// Only read when O_CREAT is set, so 2-argument callers work too.
+pub unsafe extern "C" fn shim_open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
     let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
-    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 {
-        args.next_arg::<c_int>() as libc::c_uint
-    } else {
-        0
-    };
+    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 { mode as libc::c_uint } else { 0 };
     let ret = crate::path_rewrite::with_rewritten_path(path, |p| {
         libc::open(p, hflags, mode)
     });
     update_errno(ret)
 }
 
-pub unsafe extern "C" fn shim_open64(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+pub unsafe extern "C" fn shim_open64(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
     let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
-    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 {
-        args.next_arg::<c_int>() as libc::c_uint
-    } else {
-        0
-    };
+    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 { mode as libc::c_uint } else { 0 };
     let ret = crate::path_rewrite::with_rewritten_path(path, |p| {
         #[cfg(not(target_os = "macos"))]
         {
@@ -127,31 +134,21 @@ pub unsafe extern "C" fn shim_open64(path: *const c_char, flags: c_int, mut args
     update_errno(ret)
 }
 
-pub unsafe extern "C" fn shim_openat(dirfd: c_int, path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+pub unsafe extern "C" fn shim_openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: c_int) -> c_int {
     let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
-    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 {
-        args.next_arg::<c_int>() as libc::c_uint
-    } else {
-        0
-    };
+    let mode: libc::c_uint = if hflags & libc::O_CREAT != 0 { mode as libc::c_uint } else { 0 };
     let ret = crate::path_rewrite::with_rewritten_path(path, |p| {
         libc::openat(dirfd, p, hflags, mode)
     });
     update_errno(ret)
 }
 
-pub unsafe extern "C" fn shim_ioctl(fd: c_int, request: u64, mut args: ...) -> c_int {
-    // The original shim's `ioctl(fd, request)` signature dropped the third
-    // argument, leaving garbage/zeroed calls for FIONBIO and friends.
-    let arg = args.next_arg::<*mut c_void>();
+pub unsafe extern "C" fn shim_ioctl(fd: c_int, request: u64, arg: *mut c_void) -> c_int {
     let ret = libc::ioctl(fd, request as _, arg);
     update_errno(ret)
 }
 
-pub unsafe extern "C" fn shim_fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
-    // Commands that take no third argument must not read one from the va_list.
-    let no_arg = matches!(cmd, 1 | 3); // bionic F_GETFD=1, F_GETFL=3
-    let arg: c_long = if no_arg { 0 } else { args.next_arg::<c_long>() };
+pub unsafe extern "C" fn shim_fcntl(fd: c_int, cmd: c_int, arg: c_long) -> c_int {
     let ret = match cmd {
         0 => libc::fcntl(fd, libc::F_DUPFD, arg as c_int),
         1 => libc::fcntl(fd, libc::F_GETFD),

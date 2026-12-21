@@ -370,6 +370,15 @@ pub unsafe extern "C" fn getentropy(buf: *mut std::ffi::c_void, len: usize) -> i
     0
 }
 
+pub unsafe extern "C" fn dl_iterate_phdr(
+    _callback: *const std::ffi::c_void,
+    _data: *mut std::ffi::c_void,
+) -> i32 {
+    // Minimal compat: report zero objects (compat libc++abi only uses it for
+    // unwinding diagnostics); avoids unresolved-symbol load failure.
+    0
+}
+
 // dlfcn
 pub unsafe extern "C" fn dlopen(filename: *const c_char, flag: i32) -> *mut std::ffi::c_void { libc::dlopen(filename, flag) }
 pub unsafe extern "C" fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void { libc::dlsym(handle, symbol) }

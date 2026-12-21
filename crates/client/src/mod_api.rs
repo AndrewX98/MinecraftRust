@@ -40,7 +40,7 @@ pub unsafe extern "C" fn mc_mod_log(
     fmt: *const c_char,
     args: ...,
 ) {
-    let ap = &args as *const std::ffi::VaList as *mut c_void;
+    let ap = crate::android_log_hook::va_list_ptr(&args);
     log_mod_message(level, tag, fmt, ap);
 }
 
@@ -51,7 +51,7 @@ pub unsafe extern "C" fn mc_mod_vlog(
     fmt: *const c_char,
     args: ...,
 ) {
-    let ap = &args as *const std::ffi::VaList as *mut c_void;
+    let ap = crate::android_log_hook::va_list_ptr(&args);
     log_mod_message(level, tag, fmt, ap);
 }
 

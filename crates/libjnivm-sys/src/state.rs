@@ -117,6 +117,22 @@ pub fn find_method(mid: jmethodID) -> Option<*mut std::ffi::c_void> {
     None
 }
 
+pub fn method_signature(mid: jmethodID) -> Option<String> {
+    if mid.is_null() { return None; }
+    let state = jvm_state().lock().unwrap();
+    for (_, cls) in &state.classes {
+        for ((_, sig), &f) in &cls.methods {
+            if f as jmethodID == mid {
+                return Some(sig.clone());
+            }
+        }
+    }
+    if let Some((_, sig)) = state.method_tokens.get(&mid) {
+        return Some(sig.clone());
+    }
+    None
+}
+
 pub fn method_name(mid: jmethodID) -> Option<String> {
     if mid.is_null() { return None; }
     let state = jvm_state().lock().unwrap();

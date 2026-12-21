@@ -858,6 +858,34 @@ pub fn add_symbols(handle: Handle, symbols: &HashMap<String, *mut std::ffi::c_vo
     }
 }
 
+/// Overwrite matching `global_symbols` entries with this real library's
+/// exported definitions. Used on Apple silicon after loading the Android-ABI
+/// variadic compat libc.so/liblog.so so the game binds printf/open/... to the
+/// Android-callable variants instead of the Apple-ABI Rust libc-shim entries.
+pub fn prefer_library_exports(handle: Handle, names: &[&str]) -> usize {
+    let state = STATE.read().unwrap();
+    let Some(lib) = state.libraries_by_handle.get(&handle) else {
+        return 0;
+    };
+    if lib.is_stub {
+        return 0;
+    }
+    let mut found: Vec<(String, usize)> = Vec::new();
+    for &name in names {
+        if let Some((addr, _)) = symbol::find_symbol(&lib.soinfo, name) {
+            if addr != 0 {
+                found.push((name.to_string(), addr));
+            }
+        }
+    }
+    drop(state);
+    let mut state = STATE.write().unwrap();
+    for (name, addr) in &found {
+        state.global_symbols.insert(name.clone(), *addr);
+    }
+    found.len()
+}
+
 pub fn dladdr(addr: *const std::ffi::c_void) -> Option<(Handle, String)> {
     let state = STATE.read().unwrap();
     let addr_val = addr as usize;

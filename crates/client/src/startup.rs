@@ -146,6 +146,46 @@ pub fn load_core_libraries_smoke() {
     }
 }
 
+/// Load upstream's Android-arm64 variadic-ABI compat libraries from
+/// `runtime/lib/arm64-v8a/` and make their exports win over the Rust libc-shim
+/// for the variadic symbol names (leaving non-variadic symbols on Rust shim).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn load_macos_variadic_compat() {
+    const VARIADIC_LIBC_SYMS: &[&str] = &[
+        "printf", "fprintf", "sprintf", "snprintf", "asprintf", "vprintf",
+        "vfprintf", "vsprintf", "vsnprintf", "vasprintf", "scanf", "fscanf",
+        "sscanf", "vscanf", "vfscanf", "vsscanf", "swprintf", "syscall", "open",
+        "getrandom", "mremap", "__snprintf_chk", "__vsnprintf_chk", "__vsprintf_chk",
+    ];
+    const LOG_SYMS: &[&str] = &[
+        "__android_log_print", "__android_log_vprint", "__android_log_write",
+        "__android_log_assert",
+    ];
+    let abi = crate::path_helper::get_abi_dir();
+    for (lib, names) in [("libc.so", VARIADIC_LIBC_SYMS), ("liblog.so", LOG_SYMS)] {
+        let rel = format!("lib/{}/{}", abi, lib);
+        match crate::path_helper::find_data_file(&rel) {
+            Some(path) => match linker::dlopen(&path, 0) {
+                Some(handle) => {
+                    let n = linker::prefer_library_exports(handle, names);
+                    log::info!(
+                        "macOS arm64: loaded variadic compat {} from {} ({} symbol overrides)",
+                        lib, path, n
+                    );
+                }
+                None => log::error!(
+                    "macOS arm64: failed to load variadic compat {} from {}",
+                    lib, path
+                ),
+            },
+            None => log::error!(
+                "macOS arm64: variadic compat {} not found via data file lookup",
+                rel
+            ),
+        }
+    }
+}
+
 /// Mod loading passes (port of the `ModLoader` calls in main.cpp:495-547).
 /// `preinit=true` runs before libminecraftpe.so is loaded; mods depending on
 /// the game library are deferred to the init pass. Extra dirs come from
@@ -191,6 +231,16 @@ pub fn load_core_libraries(_lib_dir: &str) -> Result<(), i32> {
 
         // 2) Load libm
         corelib::minecraft_utils::core_minecraft_utils_load_lib_m();
+
+        // 2b) Apple silicon: Android arm64 binaries use AAPCS64 variadic
+        // calling convention (varargs in registers), while Apple arm64 passes
+        // all variadic args on the stack. Load upstream's Android-ABI
+        // variadic compat libc.so / liblog.so real ELFs so game calls to
+        // printf/snprintf/open/syscall/__android_log_print bind to functions
+        // compiled for the correct ABI. Non-variadic symbols still resolve to
+        // the Rust libc-shim through global_symbols.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        load_macos_variadic_compat();
 
         // 3) Setup hybris (loads libz, hooks android log, sets up mod API)
         corelib::minecraft_utils::core_minecraft_utils_setup_hybris();

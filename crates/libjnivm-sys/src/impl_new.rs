@@ -1,6 +1,6 @@
 use crate::types::*;
 use crate::vm::JNIEnv;
-use crate::read_args::{read_jvalue_args, read_va_list_args};
+use crate::read_args::{read_jvalue_args, read_va_list_args_sig};
 use crate::state::{jvm_state, get_class_name_from_handle, alloc_object_fields, set_object_class};
 use std::ffi::CStr;
 
@@ -32,7 +32,8 @@ unsafe fn invoke_init(env: *mut JNIEnv, clazz: jclass, mid: jmethodID, obj: jobj
             if let Some(f) = cls.methods.iter().find(|((n, _s), _)| n == "<init>").map(|(_, &f)| f) {
                 drop(state);
                 let (a1, a2, a3, a4) = if va_list_args {
-                    read_va_list_args(args)
+                    let sig = crate::state::method_signature(mid);
+                    read_va_list_args_sig(args, sig.as_deref())
                 } else {
                     read_jvalue_args(args)
                 };

@@ -19,6 +19,20 @@ fn log_android_level(prio: c_int) -> util::logger::LogLevel {
 /// Format a `va_list` (a `*mut c_void` on x86_64) via the libc-shim
 /// `vsnprintf`, mirroring the C++ `Log::vlog` behaviour. Returns up to 1023
 /// formatted bytes.
+/// Convert a Rust `VaList` to the C `va_list` value expected by host
+/// `vsnprintf`. On Apple arm64 `va_list` is a pointer to the stack argument
+/// slots and Rust's `VaList` is `repr(transparent)` over that pointer.
+pub(crate) unsafe fn va_list_ptr(args: &std::ffi::VaList) -> *mut c_void {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        *(args as *const std::ffi::VaList as *const *mut c_void)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        args as *const std::ffi::VaList as *mut c_void
+    }
+}
+
 pub(crate) unsafe fn format_va_list(fmt: *const c_char, ap: *mut c_void) -> String {
     let mut buf = [0i8; 1024];
     let n = libc_shim::stdio::vsnprintf(buf.as_mut_ptr(), buf.len(), fmt, ap);
@@ -63,7 +77,7 @@ pub unsafe extern "C" fn __android_log_print(
     if tag.is_null() || fmt.is_null() {
         return;
     }
-    let ap = &args as *const std::ffi::VaList as *mut c_void;
+    let ap = va_list_ptr(&args);
     __android_log_vprint(prio, tag, fmt, ap);
 }
 
@@ -76,7 +90,7 @@ pub unsafe extern "C" fn __android_log_assert(
 ) {
     let level = util::logger::LogLevel::Error;
     if !fmt.is_null() && !tag.is_null() {
-        let ap = &args as *const std::ffi::VaList as *mut c_void;
+        let ap = va_list_ptr(&args);
         let tag = CStr::from_ptr(tag).to_string_lossy().into_owned();
         util::logger::Log::log(level, &tag, &format_va_list(fmt, ap));
     } else if !tag.is_null() {
