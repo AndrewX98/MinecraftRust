@@ -6,6 +6,18 @@ use crate::errno::host_errno_location;
 use crate::path_rewrite::with_rewritten_path;
 
 pub unsafe extern "C" fn open(path: *const c_char, flags: i32) -> i32 { libc::open(path, flags) }
+/// Host-side target of upstream's variadic compat `libc.so` `open()` wrapper
+/// (`__libc_shim_open_3`): converts bionic flags, applies path rewrites and
+/// returns the fd.
+pub unsafe extern "C" fn open_3(path: *const c_char, flags: i32, mode: i32) -> i32 {
+    let hflags = crate::bionic_conv::to_host_file_status_flags(flags);
+    let mode = if hflags & libc::O_CREAT != 0 { mode as libc::c_uint } else { 0 };
+    let ret = with_rewritten_path(path, |p| libc::open(p, hflags, mode));
+    if ret < 0 {
+        *__errno() = *host_errno_location();
+    }
+    ret
+}
 #[cfg(not(target_os = "macos"))]
 pub unsafe extern "C" fn open64(path: *const c_char, flags: i32) -> i32 { libc::open64(path, flags) }
 #[cfg(target_os = "macos")]
