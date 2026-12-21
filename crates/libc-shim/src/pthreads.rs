@@ -629,7 +629,8 @@ pub unsafe extern "C" fn pthread_cond_clockwait(
     clock: libc::clockid_t,
     ts: *const libc::timespec,
 ) -> i32 {
-    if clock == libc::CLOCK_MONOTONIC {
+    let host_clock = crate::time::host_clock_id(clock as u32);
+    if host_clock == libc::CLOCK_MONOTONIC {
         return cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts);
     }
     #[cfg(not(target_os = "macos"))]

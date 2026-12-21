@@ -43,8 +43,41 @@ pub unsafe extern "C" fn gettimeofday(tv: *mut libc::timeval, tz: *mut std::ffi:
     #[cfg(target_os = "macos")]
     { libc::gettimeofday(tv, tz) }
 }
-pub unsafe extern "C" fn clock_gettime(clock_id: u32, tp: *mut libc::timespec) -> i32 { libc::clock_gettime(clock_id as libc::clockid_t, tp) }
-pub unsafe extern "C" fn clock_getres(clock_id: u32, tp: *mut libc::timespec) -> i32 { libc::clock_getres(clock_id as libc::clockid_t, tp) }
+/// Translate a Bionic `clockid_t` (values fixed by the Android asm-generic
+/// ABI: REALTIME=0, MONOTONIC=1, PROCESS_CPUTIME=2, THREAD_CPUTIME=3,
+/// MONOTONIC_RAW=4, REALTIME_COARSE=5, MONOTONIC_COARSE=6, BOOTTIME=7) into
+/// the host's clock id. On Linux the values already match; on macOS
+/// CLOCK_MONOTONIC is 6 (not 1) so passing bionic ids straight through makes
+/// `clock_gettime(CLOCK_MONOTONIC)` fail with EINVAL (libc++ steady_clock::now
+/// then throws system_error).
+#[cfg(target_os = "macos")]
+pub(crate) fn host_clock_id(clock_id: u32) -> libc::clockid_t {
+    match clock_id {
+        0 => libc::CLOCK_REALTIME,
+        1 => libc::CLOCK_MONOTONIC,
+        2 => libc::CLOCK_PROCESS_CPUTIME_ID,
+        3 => libc::CLOCK_THREAD_CPUTIME_ID,
+        4 => libc::CLOCK_MONOTONIC_RAW,
+        5 => libc::CLOCK_REALTIME,
+        6 => libc::CLOCK_MONOTONIC,
+        7 => libc::CLOCK_MONOTONIC, // BOOTTIME: closest match on macOS
+        8 => libc::CLOCK_REALTIME,
+        9 => libc::CLOCK_MONOTONIC,
+        _ => libc::CLOCK_REALTIME,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn host_clock_id(clock_id: u32) -> libc::clockid_t {
+    clock_id as libc::clockid_t
+}
+
+pub unsafe extern "C" fn clock_gettime(clock_id: u32, tp: *mut libc::timespec) -> i32 {
+    libc::clock_gettime(host_clock_id(clock_id), tp)
+}
+pub unsafe extern "C" fn clock_getres(clock_id: u32, tp: *mut libc::timespec) -> i32 {
+    libc::clock_getres(host_clock_id(clock_id), tp)
+}
 
 pub unsafe extern "C" fn strftime_l(s: *mut c_char, max: usize, fmt: *const c_char, tm: *const libc::tm, _locale: *mut std::ffi::c_void) -> usize { libc::strftime(s, max, fmt, tm) }
 pub unsafe extern "C" fn strptime_l(s: *const c_char, fmt: *const c_char, tm: *mut libc::tm, _locale: *mut std::ffi::c_void) -> *mut c_char { libc::strptime(s, fmt, tm) }

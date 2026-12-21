@@ -602,14 +602,22 @@ pub unsafe extern "C" fn sem_clockwait(
         sem_set_errno(libc::EINVAL);
         return -1;
     };
-    sem_trywait_until(host, clockid, abs_timeout)
+    sem_trywait_until(
+        host,
+        crate::time::host_clock_id(clockid as u32) as i32,
+        abs_timeout,
+    )
 }
 
 pub unsafe extern "C" fn sem_timedwait_monotonic_np(
     sem: *mut libc::sem_t,
     abs_timeout: *const libc::timespec,
 ) -> i32 {
-    sem_clockwait(sem, libc::CLOCK_MONOTONIC as i32, abs_timeout)
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    sem_trywait_until(host, libc::CLOCK_MONOTONIC as i32, abs_timeout)
 }
 
 // sysconf
