@@ -21,9 +21,10 @@ const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
 const AAUDIO_FORMAT_PCM_I24_PACKED: i32 = 3;
 const AAUDIO_FORMAT_PCM_I32: i32 = 4;
 
-const AAUDIO_STREAM_STATE_STARTED: i32 = 5;
-const AAUDIO_STREAM_STATE_STOPPED: i32 = 3;
-const AAUDIO_STREAM_STATE_CLOSED: i32 = 8;
+// Values from NDK aaudio/AAudio.h (enum order matters to FMOD).
+const AAUDIO_STREAM_STATE_STARTED: i32 = 4;
+const AAUDIO_STREAM_STATE_STOPPED: i32 = 10;
+const AAUDIO_STREAM_STATE_CLOSED: i32 = 12;
 
 type AudioDataCallback = extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32);
 type AudioErrorCallback = extern "C" fn(*mut c_void, *mut c_void, i32);
@@ -241,6 +242,7 @@ extern "C" fn aaudio_stream_close(stream: *mut FakeAudioStream) -> i32 {
     }
     let stream = unsafe { &mut *stream };
     stream.running.store(false, Ordering::SeqCst);
+    stream.started.store(false, Ordering::SeqCst);
     if let Some(h) = stream.playback_thread.take() {
         let _ = h.join();
     }
@@ -389,6 +391,35 @@ extern "C" fn aaudio_stream_builder_set_usage(
     _builder: *mut FakeAudioStreamBuilder,
     _usage: i32,
 ) {
+}
+
+extern "C" fn aaudio_stream_builder_set_channel_mask(
+    _builder: *mut FakeAudioStreamBuilder,
+    _mask: u32,
+) {
+}
+
+extern "C" fn aaudio_stream_wait_for_state_change(
+    stream: *mut FakeAudioStream,
+    input_state: i32,
+    next_state: *mut i32,
+    timeout_nanos: i64,
+) -> i32 {
+    if stream.is_null() {
+        return AAUDIO_OK;
+    }
+    let state = aaudio_stream_get_state(stream);
+    if !next_state.is_null() {
+        unsafe { *next_state = state };
+    }
+    // Our stub transitions happen synchronously; if the caller is still
+    // waiting for a different state, do a short bounded wait instead of
+    // busy-spinning.
+    if state == input_state && timeout_nanos > 0 {
+        let us = (timeout_nanos / 1000).clamp(50, 1_000) as u64;
+        std::thread::sleep(Duration::from_micros(us));
+    }
+    AAUDIO_OK
 }
 
 extern "C" fn aaudio_stream_request_start(stream: *mut FakeAudioStream) -> i32 {
@@ -540,6 +571,8 @@ pub fn init_hybris_hooks(syms: &mut HashMap<String, *mut c_void>) {
     insert_sym(syms, "AAudioStream_getState", aaudio_stream_get_state as *mut c_void);
     insert_sym(syms, "AAudioStream_getFormat", aaudio_stream_get_format as *mut c_void);
     insert_sym(syms, "AAudioStreamBuilder_setUsage", aaudio_stream_builder_set_usage as *mut c_void);
+    insert_sym(syms, "AAudioStreamBuilder_setChannelMask", aaudio_stream_builder_set_channel_mask as *mut c_void);
+    insert_sym(syms, "AAudioStream_waitForStateChange", aaudio_stream_wait_for_state_change as *mut c_void);
     insert_sym(syms, "AAudioStream_requestStart", aaudio_stream_request_start as *mut c_void);
 }
 
