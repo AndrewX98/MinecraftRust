@@ -132,6 +132,11 @@ jobs:
           ./target/aarch64-apple-darwin/release/client -dg "$RUNNER_TEMP/mc-game" \
             > "$RUNNER_TEMP/game.log" 2>&1 &
           PID=$!
+          sleep 25
+          if kill -0 $PID 2>/dev/null; then
+            sample $PID 2 -file "$RUNNER_TEMP/game-sample.txt" >/dev/null 2>&1 || true
+            (lldb --batch -p $PID -o "thread backtrace all" -o "detach" -o "quit" > "$RUNNER_TEMP/game-lldb.txt" 2>&1 || true)
+          fi
           for i in $(seq 1 110); do
             kill -0 $PID 2>/dev/null || break
             sleep 1
@@ -141,6 +146,14 @@ jobs:
           kill -9 $PID 2>/dev/null || true
           wait $PID 2>/dev/null || true
           tail -160 "$RUNNER_TEMP/game.log"
+          if [ -f "$RUNNER_TEMP/game-lldb.txt" ]; then
+            echo "=== LLDB ATTACH ==="
+            tail -160 "$RUNNER_TEMP/game-lldb.txt"
+          fi
+          if [ -f "$RUNNER_TEMP/game-sample.txt" ]; then
+            echo "=== SAMPLE ==="
+            head -120 "$RUNNER_TEMP/game-sample.txt"
+          fi
           ls -la "$RUNNER_TEMP"/game*.png
 
       - name: Upload game log
