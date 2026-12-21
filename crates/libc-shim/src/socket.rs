@@ -10,12 +10,12 @@ pub unsafe extern "C" fn connect(sockfd: i32, addr: *const libc::sockaddr, addrl
 pub unsafe extern "C" fn listen(sockfd: i32, backlog: i32) -> i32 { libc::listen(sockfd, backlog) }
 pub unsafe extern "C" fn accept(sockfd: i32, addr: *mut libc::sockaddr, addrlen: *mut u32) -> i32 { libc::accept(sockfd, addr, addrlen) }
 pub unsafe extern "C" fn accept4(sockfd: i32, addr: *mut libc::sockaddr, addrlen: *mut u32, flags: i32) -> i32 {
-    // Bionic SOCK_NONBLOCK/SOCK_CLOEXEC happen to equal Linux values
-    // (0x800 / 0x80000); translate explicitly for portability.
-    let host_flags = (if flags & 0x800 != 0 { libc::SOCK_NONBLOCK } else { 0 })
-        | (if flags & 0x80000 != 0 { libc::SOCK_CLOEXEC } else { 0 });
     #[cfg(not(target_os = "macos"))]
     {
+        // Bionic SOCK_NONBLOCK/SOCK_CLOEXEC happen to equal Linux values
+        // (0x800 / 0x80000); translate explicitly for portability.
+        let host_flags = (if flags & 0x800 != 0 { libc::SOCK_NONBLOCK } else { 0 })
+            | (if flags & 0x80000 != 0 { libc::SOCK_CLOEXEC } else { 0 });
         libc::accept4(sockfd, addr, addrlen, host_flags)
     }
     #[cfg(target_os = "macos")]

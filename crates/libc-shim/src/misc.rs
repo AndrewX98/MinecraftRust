@@ -538,6 +538,7 @@ pub unsafe extern "C" fn sem_post(sem: *mut libc::sem_t) -> i32 {
     libc::sem_post(host)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub unsafe extern "C" fn sem_getvalue(sem: *mut libc::sem_t, sval: *mut i32) -> i32 {
     let Some(host) = sem_backing(sem) else {
         sem_set_errno(libc::EINVAL);
@@ -548,6 +549,30 @@ pub unsafe extern "C" fn sem_getvalue(sem: *mut libc::sem_t, sval: *mut i32) -> 
         return -1;
     }
     libc::sem_getvalue(host, sval)
+}
+
+/// macOS has no `sem_getvalue`; approximate it by draining the semaphore with
+/// non-blocking waits and re-posting the same count. Callers use this only for
+/// diagnostics/scheduling hints, never for synchronization decisions.
+#[cfg(target_os = "macos")]
+pub unsafe extern "C" fn sem_getvalue(sem: *mut libc::sem_t, sval: *mut i32) -> i32 {
+    let Some(host) = sem_backing(sem) else {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    };
+    if sval.is_null() {
+        sem_set_errno(libc::EINVAL);
+        return -1;
+    }
+    let mut count: i32 = 0;
+    while count < i32::MAX && libc::sem_trywait(host) == 0 {
+        count += 1;
+    }
+    for _ in 0..count {
+        libc::sem_post(host);
+    }
+    *sval = count;
+    0
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -565,7 +590,7 @@ pub unsafe extern "C" fn sem_timedwait(sem: *mut libc::sem_t, abs_timeout: *cons
         sem_set_errno(libc::EINVAL);
         return -1;
     };
-    sem_trywait_until(host, libc::CLOCK_REALTIME, abs_timeout)
+    sem_trywait_until(host, libc::CLOCK_REALTIME as i32, abs_timeout)
 }
 
 pub unsafe extern "C" fn sem_clockwait(

@@ -101,7 +101,12 @@ fn host_cond_clock() -> u32 {
 fn clock_id(v: u32) -> libc::clockid_t {
     match v {
         1 => libc::CLOCK_MONOTONIC,
+        // macOS has no CLOCK_BOOTTIME; map it to CLOCK_MONOTONIC like
+        // `to_host_clock_type` does.
+        #[cfg(not(target_os = "macos"))]
         7 => libc::CLOCK_BOOTTIME,
+        #[cfg(target_os = "macos")]
+        7 => libc::CLOCK_MONOTONIC,
         _ => libc::CLOCK_REALTIME,
     }
 }
@@ -624,12 +629,14 @@ pub unsafe extern "C" fn pthread_cond_clockwait(
     clock: libc::clockid_t,
     ts: *const libc::timespec,
 ) -> i32 {
-    let clk = match clock {
-        libc::CLOCK_MONOTONIC => COND_CLOCK_MONOTONIC,
-        libc::CLOCK_BOOTTIME => COND_CLOCK_BOOTTIME,
-        _ => COND_CLOCK_REALTIME,
-    };
-    cond_timedwait_with_clock(c, m, clk, ts)
+    if clock == libc::CLOCK_MONOTONIC {
+        return cond_timedwait_with_clock(c, m, COND_CLOCK_MONOTONIC, ts);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if clock == libc::CLOCK_BOOTTIME {
+        return cond_timedwait_with_clock(c, m, COND_CLOCK_BOOTTIME, ts);
+    }
+    cond_timedwait_with_clock(c, m, COND_CLOCK_REALTIME, ts)
 }
 
 pub unsafe extern "C" fn pthread_condattr_init(attr: *mut bionic_pthread_condattr_t) -> i32 {
