@@ -59,10 +59,36 @@ extern "C" {
 unsafe fn patch_apple_tpidr_and_flush(seg_start: usize, seg_memsz: usize) {
     let words = seg_memsz / 4;
     let p = seg_start as *mut u32;
-    for i in 0..words {
+    let mut i = 0usize;
+    while i < words {
         let w = std::ptr::read_unaligned(p.add(i));
         if (w & 0xffff_ffe0) == 0xd53b_d040 {
             std::ptr::write_unaligned(p.add(i), 0xd53b_d060 | (w & 0x1f));
+        }
+        // V8's CpuFeatures::FlushICache starts with `mrs x8, ctr_el0`, which
+        // raises EXC_BAD_INSTRUCTION on macOS arm64. The rest computes cache
+        // line sizes and runs dc civac / ic ivau. Replace the whole function
+        // entry with a tail call to Darwin's sys_icache_invalidate(start, len)
+        // (same two-argument signature).
+        if (w & 0xffff_ffe0) == 0xd53b_0020 && i + 0x40 < words
+            && std::ptr::read_unaligned(p.add(i + 1)) == 0x5280_0089
+        {
+            let mut has_dc = false;
+            let mut has_ic = false;
+            for j in i + 2..i + 0x40 {
+                let ins = std::ptr::read_unaligned(p.add(j));
+                if (ins & 0xffff_ffe0) == 0xd50b_7e20 { has_dc = true; }
+                if (ins & 0xffff_ffe0) == 0xd50b_7520 { has_ic = true; }
+            }
+            if has_dc && has_ic {
+                let target = sys_icache_invalidate as *const () as usize as u64;
+                std::ptr::write_unaligned(p.add(i), 0x5800_0050); // ldr x16, [pc, #8]
+                std::ptr::write_unaligned(p.add(i + 1), 0xd61f_0200); // br x16
+                std::ptr::write_unaligned(p.add(i + 2), target as u32);
+                std::ptr::write_unaligned(p.add(i + 3), (target >> 32) as u32);
+                i += 4;
+                continue;
+            }
         }
         // Android arm64 code occasionally contains inlined Linux syscall
         // stubs: `mov x8, #__NR_xxx; svc #0`. macOS raises EXC_SYSCALL for
@@ -90,6 +116,7 @@ unsafe fn patch_apple_tpidr_and_flush(seg_start: usize, seg_memsz: usize) {
                 }
             }
         }
+        i += 1;
     }
     sys_icache_invalidate(seg_start as *mut std::ffi::c_void, seg_memsz);
 }
