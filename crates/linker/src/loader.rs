@@ -64,6 +64,32 @@ unsafe fn patch_apple_tpidr_and_flush(seg_start: usize, seg_memsz: usize) {
         if (w & 0xffff_ffe0) == 0xd53b_d040 {
             std::ptr::write_unaligned(p.add(i), 0xd53b_d060 | (w & 0x1f));
         }
+        // Android arm64 code occasionally contains inlined Linux syscall
+        // stubs: `mov x8, #__NR_xxx; svc #0`. macOS raises EXC_SYSCALL for
+        // `svc #0` (Darwin uses a different syscall ABI), so rewrite the
+        // known ones. `sigaltstack` (__NR 132, used by the game's signal /
+        // crash-stack setup) is emulated as a successful no-op: callers get
+        // x0=0 and continue.
+        if w == 0xd400_0001 && i > 0 {
+            let prev = std::ptr::read_unaligned(p.add(i - 1));
+            let is_movx8 = (prev & 0xffe0_001f) == 0xd280_0008
+                || (prev & 0xffe0_001f) == 0x5280_0008;
+            if is_movx8 {
+                let nr = (prev >> 5) & 0xffff;
+                match nr {
+                    132 => {
+                        std::ptr::write_unaligned(p.add(i - 1), 0xd503_201f); // nop
+                        std::ptr::write_unaligned(p.add(i), 0xaa1f_03e0); // mov x0, xzr
+                    }
+                    other => {
+                        log::warn!(
+                            "linker: mac arm64: unpatched inline Linux syscall {} at {:#x}",
+                            other, seg_start + i * 4
+                        );
+                    }
+                }
+            }
+        }
     }
     sys_icache_invalidate(seg_start as *mut std::ffi::c_void, seg_memsz);
 }
