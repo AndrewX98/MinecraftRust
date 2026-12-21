@@ -149,13 +149,20 @@ pub fn load_core_libraries_smoke() {
 /// Load upstream's Android-arm64 variadic-ABI compat libraries from
 /// `runtime/lib/arm64-v8a/` and make their exports win over the Rust libc-shim
 /// for the variadic symbol names (leaving non-variadic symbols on Rust shim).
+///
+/// Note: `syscall`, `getrandom` and `mremap` must NOT be taken from compat
+/// libc.so — its versions are stubs (`syscall` only handles gettid/getrandom
+/// and returns 0 for everything else, which silently breaks Abseil's raw
+/// mmap/futex syscalls; `getrandom` returns 0 without filling the buffer).
+/// They are fixed-arity calls in AAPCS64 so the Rust shims handle them
+/// directly (see `libc_shim::linux_syscall`).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn load_macos_variadic_compat() {
     const VARIADIC_LIBC_SYMS: &[&str] = &[
         "printf", "fprintf", "sprintf", "snprintf", "asprintf", "vprintf",
         "vfprintf", "vsprintf", "vsnprintf", "vasprintf", "scanf", "fscanf",
-        "sscanf", "vscanf", "vfscanf", "vsscanf", "swprintf", "syscall", "open",
-        "getrandom", "mremap", "__snprintf_chk", "__vsnprintf_chk", "__vsprintf_chk",
+        "sscanf", "vscanf", "vfscanf", "vsscanf", "swprintf", "open",
+        "__snprintf_chk", "__vsnprintf_chk", "__vsprintf_chk",
     ];
     const LOG_SYMS: &[&str] = &[
         "__android_log_print", "__android_log_vprint", "__android_log_write",
