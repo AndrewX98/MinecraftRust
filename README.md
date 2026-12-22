@@ -82,13 +82,6 @@ If `-dd`/`-dc` are omitted, defaults are the XDG directories (`~/.local/share/mc
 * On Linux: mouse (relative mode, pointer lock, cursor hide) and keyboard fully working
 * On macOS arm64: experimental, reaches and renders the Bedrock login screen under the Apple Software Renderer in CI
 
-### Known Issues
-
-* CorePatches vtable warning (`_ZTV21AppPlatform_android23`) : non-fatal
-* Missing asset files (`subdirs.txt`, `particles.brarchive`) : non-fatal
-* GatheringServiceRequest 404s on `/api/v1.0/config/public` and `/api/v1.0/access` : non-fatal (online features disabled)
-* XAL ECDSA key cache can corrupt : remove `xal/` cache files containing `"Serialized to SharedPreferences"`
-
 ## Credits
 
 This project builds on the work of the [mcpelauncher-manifest](https://github.com/minecraft-linux/mcpelauncher-manifest/) project by ChristopherHX and contributors, which made Minecraft Bedrock on Linux viable.
