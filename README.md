@@ -5,10 +5,8 @@ Pure-Rust launcher for Minecraft Bedrock on Linux. 100% Rust : no C++, no cmake,
 ## Platform & Support
 
 * **Linux x86_64 is the primary supported platform** (game loads to main menu; mouse and keyboard work).
-* **macOS arm64 has experimental support.** Using GitHub Actions, I can build and link the macOS client on Apple toolchains and launch the real game under the Apple Software Renderer (CPU OpenGL), which verifies the Rust loader, JNI, and graphics stack through rendering the Bedrock login screen. I don't own a Mac, so hardware GPU rendering, full gameplay/input, audio, and Intel macOS still need testing — help from anyone with Mac hardware is very welcome. See `docs/PORT_MACOS.md`.
+* **macOS arm64 has experimental support.** Using GitHub Actions, I can build and link the macOS client on Apple toolchains and launch the real game under the Apple Software Renderer (CPU OpenGL), which verifies the Rust loader, JNI, and graphics stack through rendering the Bedrock login screen. I don't own a Mac, so hardware GPU rendering, full gameplay/input, audio, and Intel macOS still need testing. Help from anyone with Mac hardware is very welcome. See `docs/PORT_MACOS.md`.
 * **Xbox services are partially integrated, meaning multiplayer isn't available yet.** Sign-in runs as a PlayFab guest; online features are disabled.
-* **No imgui** : no debug/overlay UI.
-* **Aside from a slightly longer startup time, performance and behavior are identical** to the original C++ launcher.
 
 ## Architecture
 
@@ -82,7 +80,7 @@ If `-dd`/`-dc` are omitted, defaults are the XDG directories (`~/.local/share/mc
 * On Linux: game loads to main menu (loading bar 100%, main menu renders)
 * Works with Minecraft Bedrock up to **26.71** (tested with 26.71 and 1.26.20)
 * On Linux: mouse (relative mode, pointer lock, cursor hide) and keyboard fully working
-* On macOS arm64: experimental — reaches and renders the Bedrock login screen under the Apple Software Renderer in CI
+* On macOS arm64: experimental, reaches and renders the Bedrock login screen under the Apple Software Renderer in CI
 
 ### Known Issues
 
