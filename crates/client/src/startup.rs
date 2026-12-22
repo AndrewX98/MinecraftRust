@@ -205,6 +205,128 @@ pub fn load_mods(preinit: bool, mod_dirs: &[String]) {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RuntimeSelection {
+    pub root: String,
+    pub source: String,
+    pub abi: String,
+    pub game_abi: Option<String>,
+}
+
+/// Select runtime libraries for the game version and host ABI.
+///
+/// Search order (per-version overlay `<root>/<version>` first, then `<root>`):
+/// `--runtime-dir`, `<game>/runtime`, `<data>/runtime`, default XDG
+/// `<data>/runtime`, workspace/dev `runtime/`, executable-relative
+/// `runtime/`, then `./runtime` (invocation cwd). A root matches when
+/// `<root>/lib/<host abi>/` exists. The chosen root is prepended to the
+/// path_helper data search path so `find_data_file` (libsqliteX,
+/// gamecontrollerdb, ...) resolves from it first.
+pub fn setup_runtime(
+    game_dir: &str,
+    versions: &[&str],
+    override_dir: Option<&str>,
+) -> Option<RuntimeSelection> {
+    let abi = crate::path_helper::get_abi_dir().to_string();
+    let game_path = std::path::Path::new(game_dir);
+    let game_abi = crate::versions::detect_game_abi(game_path);
+    if let Some(ga) = &game_abi {
+        if ga != &abi {
+            log::warn!(
+                "runtime: game directory provides abi '{}' but host abi is '{}'; trying host runtime libs anyway",
+                ga,
+                abi
+            );
+        }
+    }
+
+    let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
+    if let Some(dir) = override_dir.filter(|s| !s.is_empty()) {
+        candidates.push(("--runtime-dir".to_string(), std::path::PathBuf::from(dir)));
+    }
+    candidates.push((
+        "game/runtime".to_string(),
+        game_path.join("runtime"),
+    ));
+    let data_dir = primary_data_dir();
+    let data_trim = data_dir.trim_end_matches('/');
+    if !data_trim.is_empty() {
+        candidates.push((
+            format!("{data_trim}/runtime"),
+            std::path::PathBuf::from(format!("{data_trim}/runtime")),
+        ));
+    }
+    let default_data = crate::path_helper::default_primary_data_directory();
+    let default_trim = default_data.trim_end_matches('/');
+    if !default_trim.is_empty() && default_trim != data_trim {
+        candidates.push((
+            format!("{default_trim}/runtime"),
+            std::path::PathBuf::from(format!("{default_trim}/runtime")),
+        ));
+    }
+    for dev in crate::path_helper::dev_extra_paths() {
+        if dev.ends_with("/runtime") || *dev == "runtime" {
+            candidates.push(("dev/runtime".to_string(), std::path::PathBuf::from(dev)));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(("exe/runtime".to_string(), dir.join("runtime")));
+            if let Some(parent) = dir.parent() {
+                candidates.push(("exe/../runtime".to_string(), parent.join("runtime")));
+                if let Some(parent2) = parent.parent() {
+                    candidates.push(("exe/../../runtime".to_string(), parent2.join("runtime")));
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(("cwd/runtime".to_string(), cwd.join("runtime")));
+    }
+
+    // Try each version key (instance/catalog version first, then dir name).
+    let mut found: Option<(std::path::PathBuf, String, String)> = None;
+    for version in versions.iter().filter(|v| !v.is_empty()) {
+        if let Some((root, desc)) =
+            crate::versions::select_runtime_root(&candidates, version, &abi)
+        {
+            found = Some((root, desc, (*version).to_string()));
+            break;
+        }
+    }
+    match found {
+        Some((root, source, matched_version)) => {
+            let root_str = root.to_string_lossy().into_owned();
+            crate::path_helper::add_search_dir(&root_str);
+            let gcdb = root.join("gamecontrollerdb");
+            if gcdb.is_dir() {
+                crate::path_helper::add_search_dir(&gcdb.to_string_lossy());
+            }
+            log::info!(
+                "runtime: selected {} for version '{}' abi '{}' ({})",
+                root_str,
+                matched_version,
+                abi,
+                source
+            );
+            Some(RuntimeSelection {
+                root: root_str,
+                source,
+                abi,
+                game_abi,
+            })
+        }
+        None => {
+            log::warn!(
+                "runtime: no lib/{}/ runtime directory found for version {:?}; using default search paths",
+                abi,
+                versions
+            );
+            None
+        }
+    }
+}
+
 pub fn primary_data_dir() -> String {
     unsafe {
         std::ffi::CStr::from_ptr(crate::path_helper::path_helper_get_primary_data_directory())

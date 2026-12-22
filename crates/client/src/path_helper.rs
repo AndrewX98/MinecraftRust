@@ -27,6 +27,9 @@ struct PathInfo {
     override_data_dir: String,
     override_cache_dir: String,
     game_dir: String,
+    /// Explicit search dirs registered at runtime (e.g. the selected runtime
+    /// directory), checked before the default data candidates.
+    extra_dirs: Vec<String>,
 }
 
 impl PathInfo {
@@ -47,6 +50,7 @@ impl PathInfo {
                 override_data_dir: cwd,
                 override_cache_dir: String::new(),
                 game_dir: String::new(),
+                extra_dirs: Vec::new(),
             };
         }
         let data_home = Self::xdg_data_home(&home_dir);
@@ -61,6 +65,7 @@ impl PathInfo {
             override_data_dir: String::new(),
             override_cache_dir: String::new(),
             game_dir: String::new(),
+            extra_dirs: Vec::new(),
         }
     }
 
@@ -122,6 +127,18 @@ pub fn get_cache_directory() -> String {
     }
 }
 
+/// Default XDG data dir, ignoring any `-dd` override (used to locate shared
+/// runtime files even when an instance-specific data dir is selected).
+pub fn default_primary_data_directory() -> String {
+    let info = PATH_INFO.lock().unwrap();
+    format!("{}/{}/", info.data_home, APP_DIR_NAME)
+}
+
+/// Compile-time extra runtime search paths (workspace `runtime/` in dev builds).
+pub fn dev_extra_paths() -> &'static [&'static str] {
+    DEV_EXTRA_PATHS
+}
+
 pub fn get_game_dir() -> String {
     let info = PATH_INFO.lock().unwrap();
     if !info.game_dir.is_empty() {
@@ -154,6 +171,24 @@ pub fn set_cache_dir(dir: &str) {
     info.override_cache_dir = normalize_dir(dir);
 }
 
+/// Register an extra data search directory (checked before all defaults).
+/// Used by runtime-lib selection so `find_data_file` resolves per-version,
+/// per-arch runtime files first.
+pub fn add_search_dir(dir: &str) {
+    let dir = normalize_dir(dir);
+    if dir.is_empty() {
+        return;
+    }
+    let mut info = PATH_INFO.lock().unwrap();
+    info.extra_dirs.retain(|d| d != &dir);
+    info.extra_dirs.insert(0, dir);
+}
+
+/// Clear runtime-added extra search dirs (used by tests).
+pub fn clear_search_dirs() {
+    PATH_INFO.lock().unwrap().extra_dirs.clear();
+}
+
 pub fn file_exists(path: &str) -> bool {
     Path::new(path).exists()
 }
@@ -173,6 +208,9 @@ pub fn get_working_dir() -> String {
 
 fn candidate_data_dirs(info: &PathInfo, path: &str) -> Vec<String> {
     let mut v = Vec::new();
+    for dir in &info.extra_dirs {
+        v.push(format!("{}{}", dir, path));
+    }
     if !info.override_data_dir.is_empty() {
         v.push(format!("{}{}", info.override_data_dir, path));
     } else {

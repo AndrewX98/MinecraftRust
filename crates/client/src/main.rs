@@ -45,6 +45,9 @@ mod xbox_auth;
 mod imgui_ui;
 mod perf;
 mod mod_menu;
+mod cli;
+mod instances;
+mod versions;
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 
@@ -104,10 +107,19 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
 
+    // Management subcommands (import/download/versions/instances/...).
+    if let Some(cmd) = args.get(1) {
+        if cli::is_subcommand(cmd) {
+            std::process::exit(cli::run(&args[1..]));
+        }
+    }
+
     let mut parser = util::arg_parser::ArgParser::new();
     let game_dir = util::arg_parser::arg_string(&mut parser, "--game-dir", "-dg", "Directory with the game and assets", "");
     let data_dir = util::arg_parser::arg_string(&mut parser, "--data-dir", "-dd", "Directory to use for the data", "");
     let cache_dir = util::arg_parser::arg_string(&mut parser, "--cache-dir", "-dc", "Directory to use for cache", "");
+    let instance = util::arg_parser::arg_string(&mut parser, "--instance", "-i", "Instance (profile) name to launch; creates it if -dg matches", "");
+    let runtime_dir = util::arg_parser::arg_string(&mut parser, "--runtime-dir", "", "Override runtime library root (lib/<abi> layout)", "");
     let print_version = util::arg_parser::arg_flag(&mut parser, "--version", "-v", "Print version info");
     let smoke = util::arg_parser::arg_bool(&mut parser, "-smoke", "", "Smoke mode: create the window, hold it 6s, exit (no game files needed)", false);
     let window_backend = util::arg_parser::arg_string(&mut parser, "--window-backend", "-wb", "Window backend: eglut (default) or glfw (mac-backend test hatch, Linux only)", "eglut");
@@ -122,10 +134,15 @@ fn main() {
     let had_help_flag = args.iter().any(|a| a == "-h" || a == "--help");
 
     if !parser.parse(&args) {
+        if had_help_flag {
+            cli::print_commands();
+            std::process::exit(0);
+        }
         if !had_help_flag {
             if args.len() <= 1 {
-                eprintln!("Error: --game-dir (-dg) is required");
+                eprintln!("Error: --game-dir (-dg) or --instance (-i) is required");
                 parser.print_help();
+                cli::print_commands();
             }
             std::process::exit(1);
         }
@@ -137,15 +154,170 @@ fn main() {
         return;
     }
 
-    let minecraft_dir = game_dir.get();
+    let explicit_dg = game_dir.get();
+    let explicit_dd = data_dir.get();
+    let explicit_dc = cache_dir.get();
+    let instance_name = instance.get();
+    let mut runtime_override = runtime_dir.get();
     // smoke mode never touches game files
-    if minecraft_dir.is_empty() && !smoke.get() {
-        eprintln!("Error: --game-dir (-dg) is required");
+    if explicit_dg.is_empty() && instance_name.is_empty() && !smoke.get() {
+        eprintln!("Error: --game-dir (-dg) or --instance (-i) is required");
         parser.print_help();
+        cli::print_commands();
         std::process::exit(1);
     }
 
     log::info!("mcpelauncher-client: starting");
+
+    // Resolve the instance/profile (if any) into concrete game/data/cache dirs.
+    // Legacy -dg/-dd/-dc launches behave exactly as before.
+    let mut active_instance: Option<instances::Instance> = None;
+    let mut game_dir_resolved = explicit_dg.clone();
+    // With -i, -dd is the launcher data root (instances/<name>/...), not a direct
+    // game data dir override; the instance's data dir is filled in below.
+    let mut data_dir_resolved = if instance_name.is_empty() {
+        explicit_dd.clone()
+    } else {
+        String::new()
+    };
+    let mut cache_dir_resolved = explicit_dc.clone();
+    let base_data_dir = if !explicit_dd.is_empty() {
+        std::path::PathBuf::from(&explicit_dd)
+    } else {
+        std::path::PathBuf::from(crate::path_helper::get_primary_data_directory())
+    };
+
+    if !instance_name.is_empty() {
+        instances::validate_name(&instance_name).unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
+        let existing = instances::exists(&base_data_dir, &instance_name);
+        let inst = if existing {
+            match instances::load(&base_data_dir, &instance_name) {
+                Ok(inst) => inst,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            // Auto-create the instance from -dg when given, otherwise from the
+            // matching installed version name.
+            let source = if !explicit_dg.is_empty() {
+                Some(std::path::PathBuf::from(&explicit_dg))
+            } else {
+                let cand = versions::default_extracted_root().join(&instance_name);
+                if cand.is_dir() {
+                    Some(cand)
+                } else {
+                    None
+                }
+            };
+            let Some(source) = source else {
+                eprintln!(
+                    "Error: instance '{instance_name}' does not exist and no matching extracted version was found.\n\
+                     Create it with `client instance create {instance_name} --from <dir|version>`,\n\
+                     or launch with `client -i {instance_name} -dg <extracted-dir>` to create it now."
+                );
+                std::process::exit(1);
+            };
+            match instances::create_from_game_dir(
+                &base_data_dir,
+                &instance_name,
+                &source,
+                None,
+                false,
+            ) {
+                Ok(inst) => {
+                    log::info!(
+                        "instance '{}' created (version {}, game {})",
+                        inst.name,
+                        inst.version,
+                        inst.game_dir
+                    );
+                    inst
+                }
+                Err(e) => {
+                    eprintln!("Error: failed to create instance '{instance_name}': {e}");
+                    std::process::exit(1);
+                }
+            }
+        };
+
+        // -dg overrides the stored game dir and refreshes metadata.
+        let inst = if !explicit_dg.is_empty()
+            && std::path::PathBuf::from(&inst.game_dir)
+                != std::path::PathBuf::from(&explicit_dg)
+        {
+            match instances::create_from_game_dir(
+                &base_data_dir,
+                &instance_name,
+                std::path::Path::new(&explicit_dg),
+                None,
+                true,
+            ) {
+                Ok(updated) => updated,
+                Err(e) => {
+                    eprintln!("Error: failed to update instance '{instance_name}': {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            inst
+        };
+
+        let game_path = instances::resolve_game_dir(&inst, None);
+        if !game_path.is_dir() && !smoke.get() {
+            eprintln!(
+                "Error: instance '{}' game directory is missing: {}",
+                inst.name,
+                game_path.display()
+            );
+            std::process::exit(1);
+        }
+        game_dir_resolved = game_path.to_string_lossy().into_owned();
+        if data_dir_resolved.is_empty() {
+            data_dir_resolved = instances::data_dir_for(&base_data_dir, &inst)
+                .to_string_lossy()
+                .into_owned();
+        }
+        if cache_dir_resolved.is_empty() {
+            cache_dir_resolved = instances::cache_dir_for(&base_data_dir, &inst)
+                .to_string_lossy()
+                .into_owned();
+        }
+        if runtime_override.is_empty() {
+            if let Some(rt) = &inst.runtime_dir {
+                runtime_override = rt.clone();
+            }
+        }
+        log::info!(
+            "instance '{}': version {}, game dir {}, data dir {}, cache dir {}",
+            inst.name,
+            inst.version,
+            game_dir_resolved,
+            data_dir_resolved,
+            cache_dir_resolved
+        );
+        active_instance = Some(inst);
+    }
+
+    let minecraft_dir = game_dir_resolved;
+    if minecraft_dir.is_empty() && !smoke.get() {
+        eprintln!("Error: --game-dir (-dg) or --instance (-i) is required");
+        parser.print_help();
+        cli::print_commands();
+        std::process::exit(1);
+    }
+    let data_dir_str = data_dir_resolved;
+    let cache_dir_str = cache_dir_resolved;
+    if !data_dir_str.is_empty() {
+        let _ = std::fs::create_dir_all(&data_dir_str);
+    }
+    if !cache_dir_str.is_empty() {
+        let _ = std::fs::create_dir_all(&cache_dir_str);
+    }
 
     // CPU-only software rendering must be requested before EGL/NSGL/NSOpenGL
     // initialize their renderer. On Linux Mesa reads LIBGL_ALWAYS_SOFTWARE and
@@ -179,18 +351,81 @@ fn main() {
     #[cfg(target_os = "macos")]
     let _ = window_backend.get();
 
-    // Set up paths — only pass -dd/-dc when explicitly provided.
-    // C++ PathHelper defaults to XDG dirs (~/.local/share/mcpelauncher/, ~/.cache/mcpelauncher/).
-    let data_dir_str = data_dir.get();
-    let cache_dir_str = cache_dir.get();
+    // Detect the game's manifest version (for instance metadata / version API /
+    // version-specific runtime selection) before starting the game.
+    let manifest_info = if smoke.get() {
+        None
+    } else {
+        versions::detect_installed_version(std::path::Path::new(&minecraft_dir))
+    };
+
     perf::span("paths_version", || {
         startup::setup_paths(
             Some(&minecraft_dir),
             if data_dir_str.is_empty() { None } else { Some(&data_dir_str) },
             if cache_dir_str.is_empty() { None } else { Some(&cache_dir_str) },
         );
-        startup::init_version("com.mojang.minecraftpe", 0);
+        if let Some(info) = &manifest_info {
+            log::info!(
+                "game manifest: {} (version code {}, package {})",
+                info.version_name,
+                info.version_code,
+                info.package
+            );
+            startup::init_version(
+                if info.package.is_empty() {
+                    "com.mojang.minecraftpe"
+                } else {
+                    &info.package
+                },
+                info.version_code,
+            );
+        } else {
+            startup::init_version("com.mojang.minecraftpe", 0);
+        }
     });
+
+    // Select runtime libraries for this game version/arch (per-version overlay
+    // then generic root; prepended to the path_helper search path).
+    perf::span("runtime_select", || {
+        let mut version_keys: Vec<String> = Vec::new();
+        if let Some(inst) = &active_instance {
+            if !inst.version.is_empty() {
+                version_keys.push(inst.version.clone());
+            }
+            if !inst.manifest_version.is_empty() {
+                version_keys.push(inst.manifest_version.clone());
+            }
+        }
+        if let Some(info) = &manifest_info {
+            if !info.version_name.is_empty() && !version_keys.contains(&info.version_name) {
+                version_keys.push(info.version_name.clone());
+            }
+        }
+        if let Some(name) = std::path::Path::new(&minecraft_dir).file_name() {
+            let name = name.to_string_lossy().into_owned();
+            if !name.is_empty() && !version_keys.contains(&name) {
+                version_keys.push(name);
+            }
+        }
+        let version_refs: Vec<&str> = version_keys.iter().map(String::as_str).collect();
+        let _ = startup::setup_runtime(
+            &minecraft_dir,
+            &version_refs,
+            if runtime_override.is_empty() {
+                None
+            } else {
+                Some(&runtime_override)
+            },
+        );
+    });
+
+    // Persist last-played timestamp for the active instance.
+    if let Some(inst) = active_instance.as_mut() {
+        if let Err(e) = instances::touch_last_played(&base_data_dir, inst) {
+            log::warn!("instances: failed to update '{}': {e}", inst.name);
+        }
+    }
 
     // Load launcher settings (<data dir>/mcpelauncher-client-settings.txt) —
     // port of C++ Settings::load() (main.cpp:290). Must happen before the

@@ -15,6 +15,7 @@ libc-shim = { path = "../libc-shim" }
 minecraft-imported-symbols = { path = "../minecraft-imported-symbols" }
 util = { path = "../util" }
 apkinfo = { path = "../apkinfo" }
+axml-parser = { path = "../axml-parser" }
 libjnivm-sys = { path = "../libjnivm-sys" }
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
@@ -26,7 +27,12 @@ simple-ipc = { path = "../simple-ipc" }
 daemon-utils = { path = "../daemon-utils" }
 msa-daemon-client = { path = "../msa-daemon-client" }
 cll-telemetry = { path = "../cll-telemetry" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+chrono = "0.4"
+regex = "1"
+sha2 = "0.10"
+zip = { version = "9.2", default-features = false, features = ["deflate-flate2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "process", "fs", "sync", "io-util", "net"] }
 dear-imgui-rs = "0.17"
 dear-imgui-sys = "0.17"
