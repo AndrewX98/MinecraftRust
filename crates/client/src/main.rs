@@ -111,6 +111,12 @@ fn main() {
     let print_version = util::arg_parser::arg_flag(&mut parser, "--version", "-v", "Print version info");
     let smoke = util::arg_parser::arg_bool(&mut parser, "-smoke", "", "Smoke mode: create the window, hold it 6s, exit (no game files needed)", false);
     let window_backend = util::arg_parser::arg_string(&mut parser, "--window-backend", "-wb", "Window backend: eglut (default) or glfw (mac-backend test hatch, Linux only)", "eglut");
+    let software_rendering = util::arg_parser::arg_flag(
+        &mut parser,
+        "--software-rendering",
+        "-sw",
+        "Force CPU-only software OpenGL rendering (llvmpipe on Linux, Apple Software Renderer on macOS)",
+    );
     let mods = util::arg_parser::arg_string(&mut parser, "--mods", "-m", "Additional directories to load mods from split by ','", "");
 
     let had_help_flag = args.iter().any(|a| a == "-h" || a == "--help");
@@ -140,6 +146,20 @@ fn main() {
     }
 
     log::info!("mcpelauncher-client: starting");
+
+    // CPU-only software rendering must be requested before EGL/NSGL/NSOpenGL
+    // initialize their renderer. On Linux Mesa reads LIBGL_ALWAYS_SOFTWARE and
+    // GALLIUM_DRIVER; on macOS the patched GLFW/NSGL reads the internal env
+    // signal and selects kCGLRendererGenericFloatID.
+    if software_rendering.get() {
+        #[cfg(target_os = "linux")]
+        {
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+            std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+        }
+        std::env::set_var("MCPELAUNCHER_SOFTWARE_GL", "1");
+        log::info!("software rendering requested: forcing CPU-only OpenGL");
+    }
 
     // Window backend selection (Linux only; macOS is always GLFW).
     // Must happen before any window is created.

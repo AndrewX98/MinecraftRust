@@ -16,6 +16,11 @@ default prebuilt static GLFW (`glfw` with `default-features = false`, feature `d
 CI workflow `.github/workflows/macos.yml` — manual dispatch only, jobs:
 macOS arm64 / macOS x86_64 (cross-built) / Linux x86_64.
 
+**Force CPU rendering**: pass `--software-rendering` (`-sw`) to the client. On
+macOS the patched GLFW selects `kCGLRendererGenericFloatID` via
+`NSOpenGLPFARendererID` (even on hardware Macs); on Linux it sets Mesa
+`LIBGL_ALWAYS_SOFTWARE=1` / `GALLIUM_DRIVER=llvmpipe` before EGL init.
+
 **Full game verified in CI (`run_game=true`, `runner=macos-15`) ✅** — the arm64 job downloads/
 caches the 1.26.71.1 APK, loads `libminecraftpe.so` through the Rust linker, renders the real
 Bedrock login/UI screen under the Apple Software Renderer and uploads `game-*.png` captures

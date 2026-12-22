@@ -1,11 +1,41 @@
 diff --git a/src/nsgl_context.m b/src/nsgl_context.m
-index daa8367..ba9af46 100644
+index daa8367..4a6c60b 100644
 --- a/src/nsgl_context.m
 +++ b/src/nsgl_context.m
-@@ -312,6 +312,18 @@ GLFWbool _glfwCreateContextNSGL(_GLFWwindow* window,
+@@ -29,6 +29,7 @@
+ #if defined(_GLFW_COCOA)
+ 
+ #include <unistd.h>
++#include <stdlib.h>
+ #include <math.h>
+ 
+ static void makeContextCurrentNSGL(_GLFWwindow* window)
+@@ -204,7 +205,19 @@ GLFWbool _glfwCreateContextNSGL(_GLFWwindow* window,
+     NSOpenGLPixelFormatAttribute attribs[40];
+     int index = 0;
+ 
+-    ADD_ATTRIB(NSOpenGLPFAAccelerated);
++    const char* software_gl = getenv("MCPELAUNCHER_SOFTWARE_GL");
++    const GLFWbool forceSoftware =
++        software_gl != NULL && software_gl[0] != '\0' && software_gl[0] != '0';
++
++    if (forceSoftware)
++    {
++        // CPU-only mode (client --software-rendering): select Apple's
++        // software float renderer instead of any hardware GPU.
++        ADD_ATTRIB(NSOpenGLPFARendererID);
++        ADD_ATTRIB(kCGLRendererGenericFloatID);
++    }
++    else
++        ADD_ATTRIB(NSOpenGLPFAAccelerated);
+     ADD_ATTRIB(NSOpenGLPFAClosestPolicy);
+ 
+     if (ctxconfig->nsgl.offline)
+@@ -311,6 +324,18 @@ GLFWbool _glfwCreateContextNSGL(_GLFWwindow* window,
+ 
      window->context.nsgl.pixelFormat =
          [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs];
-     if (window->context.nsgl.pixelFormat == nil)
++    if (window->context.nsgl.pixelFormat == nil && !forceSoftware)
 +    {
 +        // NSOpenGLPFAAccelerated (first attribute) excludes the Apple
 +        // Software Renderer, the only renderer present on virtualized /
@@ -17,7 +47,6 @@ index daa8367..ba9af46 100644
 +        window->context.nsgl.pixelFormat =
 +            [[NSOpenGLPixelFormat alloc] initWithAttributes:attribs];
 +    }
-+    if (window->context.nsgl.pixelFormat == nil)
+     if (window->context.nsgl.pixelFormat == nil)
      {
          _glfwInputError(GLFW_FORMAT_UNAVAILABLE,
-                         "NSGL: Failed to find a suitable pixel format");

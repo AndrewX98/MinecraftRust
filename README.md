@@ -58,11 +58,15 @@ Program Help
 -dd --data-dir     Directory to use for the data
 -dc --cache-dir    Directory to use for cache
 -v  --version      Print version info
+-sw --software-rendering  Force CPU-only software OpenGL rendering (llvmpipe on Linux, Apple Software Renderer on macOS)
 ```
 
 ```bash
 # quick start
 timeout 25 ./target/debug/client -dg /path/to/extracted/minecraft
+
+# force CPU-only software OpenGL (Linux llvmpipe / macOS Apple Software Renderer)
+./target/debug/client -dg /path/to/extracted/minecraft --software-rendering
 
 # with explicit data/cache dirs
 ./target/debug/client \
