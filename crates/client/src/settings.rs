@@ -114,12 +114,12 @@ pub extern "C" fn mc_settings_set_menubarsize(v: i32) {
 
 #[no_mangle]
 pub extern "C" fn mc_settings_get_enable_menubar() -> bool {
-    // Menubar is always enabled; visibility is toggled per session / via Alt.
-    true
+    ENABLE_MENUBAR.load(Ordering::SeqCst)
 }
 
 #[no_mangle]
-pub extern "C" fn mc_settings_set_enable_menubar(_v: bool) {
+pub extern "C" fn mc_settings_set_enable_menubar(v: bool) {
+    ENABLE_MENUBAR.store(v, Ordering::SeqCst);
 }
 
 #[no_mangle]
@@ -134,12 +134,12 @@ pub extern "C" fn mc_settings_set_vsync(v: bool) {
 
 #[no_mangle]
 pub extern "C" fn mc_settings_get_alt_focus_menubar() -> bool {
-    // Alt always shows/focuses the menubar.
-    true
+    ALT_FOCUS_MENUBAR.load(Ordering::SeqCst)
 }
 
 #[no_mangle]
-pub extern "C" fn mc_settings_set_alt_focus_menubar(_v: bool) {
+pub extern "C" fn mc_settings_set_alt_focus_menubar(v: bool) {
+    ALT_FOCUS_MENUBAR.store(v, Ordering::SeqCst);
 }
 
 #[no_mangle]
@@ -267,7 +267,9 @@ pub fn load() {
                 }
             }
             "enable_menubar" => {
-                ENABLE_MENUBAR.store(true, Ordering::SeqCst);
+                if let Some(b) = parse_bool(value) {
+                    ENABLE_MENUBAR.store(b, Ordering::SeqCst);
+                }
             }
             "fullscreen" => {
                 if let Some(b) = parse_bool(value) {
@@ -279,8 +281,8 @@ pub fn load() {
                     VSYNC.store(b, Ordering::SeqCst);
                 }
             }
-            // Alt focus is always enabled; keep the key for settings compatibility.
-            "menubarFocusKey" => ALT_FOCUS_MENUBAR.store(true, Ordering::SeqCst),
+            // C++ stores the focus key as a string ("alt"/""); we only have alt.
+            "menubarFocusKey" => ALT_FOCUS_MENUBAR.store(value.trim() == "alt", Ordering::SeqCst),
             "enable_fps_hud" => {
                 if let Ok(v) = value.trim().parse::<i32>() {
                     FPS_HUD_MODE.store(v, Ordering::SeqCst);
